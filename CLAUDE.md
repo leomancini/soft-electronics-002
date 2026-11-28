@@ -1,0 +1,36 @@
+# soft-electronics-002
+
+Arduino sketches for an Adafruit Feather ESP32-S3 TFT, built and uploaded with `arduino-cli`.
+
+## Hardware
+
+- **Target board:** Adafruit Feather ESP32-S3 TFT
+  - FQBN: `esp32:esp32:adafruit_feather_esp32s3_tft` (core `esp32:esp32` 4.0.0)
+  - Port: a `/dev/cu.usbmodem*` device. More than one board may be plugged in, so find the one whose USB product name is "Feather ESP32-S3 TFT": `ioreg -l -w0 | grep -B60 usbmodem | grep -E 'Product Name|IOCalloutDevice'`
+- **Not the target:** an Adafruit KB2040 may also be plugged in, on its own `usbmodem` port. It runs CircuitPython, and the `/Volumes/CIRCUITPY` drive belongs to it. Don't upload to it or edit its files.
+
+## Display orientation
+
+The built-in 1.14" ST7789 screen (240x135) is mounted **rotated 90°** relative to how it's viewed.
+With `tft.setRotation(3)` (the Adafruit example default), text runs sideways, with the end of each line at the top.
+Use **`tft.setRotation(0)`** so text reads upright. This makes the screen **portrait, 135 wide x 240 tall**,
+so lay everything out for that size.
+
+## LEDs
+
+Keep every board LED off in every sketch. At the start of `setup()`:
+`rgbLedWrite(PIN_NEOPIXEL, 0, 0, 0)`, set `NEOPIXEL_POWER` LOW, and set `LED_BUILTIN` (red LED, D13) LOW.
+The TFT backlight stays on because the screen needs it. The orange CHG LED is wired in hardware and can't be switched off from code.
+
+## Build & upload
+
+```
+arduino-cli compile --upload --fqbn esp32:esp32:adafruit_feather_esp32s3_tft -p <port> <sketch_dir>
+```
+
+Serial monitor: `arduino-cli monitor -p <port> -c baudrate=115200`
+
+## Libraries
+
+Adafruit GFX, Adafruit ST7735 and ST7789, Adafruit BusIO.
+The TFT needs `TFT_I2C_POWER` and `TFT_BACKLITE` driven HIGH before `tft.init(135, 240)`.
