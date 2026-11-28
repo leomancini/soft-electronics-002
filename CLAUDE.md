@@ -38,3 +38,11 @@ The TFT needs `TFT_I2C_POWER` and `TFT_BACKLITE` driven HIGH before `tft.init(13
 ## Gotchas
 
 - arduino-cli adds function declarations automatically, near the top of the file. Any struct used in a function signature has to be defined before the first function in the `.ino`, or the build fails with "does not name a type".
+
+## Soft sketch (`soft/`)
+
+- Runs a plasma animation on the TFT. The board is a permanent Wi-Fi access point named **Soft**, with a captive portal that sends visitors to the control page at **http://soft.local** (http://192.168.4.1 also works).
+- Wi-Fi credentials live in `soft/secrets.h`, which is gitignored; `soft/secrets.example.h` is the template. If `secrets.h` is missing, the network is open.
+- `page.h` holds the control page. Its preview reimplements the firmware's plasma math in JS. **If you change `drawPlasma()`, `buildLut()` or the palettes, change the JS copy to match.**
+- Settings persist in NVS (Preferences namespace `soft`), saved 2 seconds after the last change.
+- Don't switch the Mac's Wi-Fi to the board's network: the user stays on their normal Wi-Fi and tests from their phone.
