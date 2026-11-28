@@ -4,33 +4,34 @@
 const char PAGE_HTML[] PROGMEM = R"HTML(<!doctype html>
 <html><head>
 <meta charset="utf-8">
-<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no,viewport-fit=cover">
 <title>Soft</title>
 <style>
-:root{color-scheme:dark;--sq:64px;--h:56px;--k:44px;--p:6px}
+:root{color-scheme:dark;--pvh:min(30vh,240px);--pw:calc(var(--pvh) * 135 / 240);--h:48px;--k:48px;--p:0px}
+html,body{touch-action:manipulation}
 *{box-sizing:border-box;-webkit-tap-highlight-color:transparent}
 body{margin:0 auto;font:18px/1.3 -apple-system,system-ui,sans-serif;background:#000;color:#ddd;
   padding:28px 0 40px;max-width:480px;-webkit-user-select:none;user-select:none}
 .pad{padding:0 max(20px,env(safe-area-inset-right)) 0 max(20px,env(safe-area-inset-left))}
 
-/* live preview, shaped like the board's portrait screen */
-#pv{display:block;margin:0 auto;height:min(28vh,220px);aspect-ratio:135/240;border-radius:14px;background:#000;image-rendering:pixelated}
-
-/* palette scroller: squares, current one centered */
-.strip{position:relative;display:flex;gap:12px;overflow-x:auto;scroll-snap-type:x mandatory;scrollbar-width:none;
-  padding:28px calc(50% - var(--sq)/2) 18px}
+/* palette carousel: each item is a live preview of the board's portrait screen in that
+   palette; the centered one is the selection and mirrors the board exactly */
+.strip{position:relative;display:flex;gap:14px;overflow-x:auto;scroll-snap-type:x mandatory;scrollbar-width:none;
+  padding:0 calc(50% - var(--pw)/2) 10px}
 .strip{-webkit-mask-image:linear-gradient(90deg,transparent,#000 28%,#000 72%,transparent);
   mask-image:linear-gradient(90deg,transparent,#000 28%,#000 72%,transparent)}
 .strip::-webkit-scrollbar{display:none}
-.pal{flex:none;width:var(--sq);height:var(--sq);scroll-snap-align:center;scroll-snap-stop:always;border-radius:14px;
+.pal{display:block;flex:none;width:var(--pw);height:var(--pvh);scroll-snap-align:center;scroll-snap-stop:always;border-radius:14px;
+  background:#000;image-rendering:pixelated;
   opacity:.3;transition:opacity .25s}
+.pal:not(.on){cursor:pointer}
 .pal.on{opacity:1}
 
 /* chunky slider: a circle riding in a rounded track */
 .ctl{display:flex;gap:12px;margin-top:20px}
-.f{display:flex;flex-direction:column;gap:8px;flex:1;min-width:0}
+.f{display:flex;flex-direction:column;gap:11px;flex:1;min-width:0}
 .f.fixed{flex:none}
-.lb{font-size:17px;color:#888;padding-left:6px}
+.lb{font-size:17px;color:#5c5c5c;padding-left:6px}
 .sl,.sw{position:relative;height:var(--h);border-radius:calc(var(--h)/2);background:#141414;cursor:pointer;transition:opacity .2s,background .2s}
 .sl,.sw{touch-action:none}
 /* invisible hit area larger than the visible track */
@@ -38,9 +39,10 @@ body{margin:0 auto;font:18px/1.3 -apple-system,system-ui,sans-serif;background:#
 .sl .fill{position:absolute;top:0;bottom:0;left:0;border-radius:calc(var(--h)/2);background:#262626}
 .knob{position:absolute;top:var(--p);width:var(--k);height:var(--k);border-radius:50%;
   background:#e6e6e6;color:#000;display:grid;place-items:center;transition:transform .15s}
-.sl.drag .knob{transform:scale(1.08)}
-.sl .v{position:absolute;right:22px;top:0;line-height:var(--h);font-size:17px;color:#666;font-variant-numeric:tabular-nums;pointer-events:none}
-.sw{width:calc(2 * var(--k) + 2 * var(--p) - 4px)}
+.sl .v{position:absolute;left:0;top:0;white-space:nowrap;line-height:var(--h);font-size:17px;color:#7e7e7e;font-variant-numeric:tabular-nums;pointer-events:none}
+/* same 4.5:1 contrast on the track (#141414) and on the fill (#262626) */
+.sl .v.onfill{color:#8c8c8c}
+.sw{width:calc(var(--k) * 1.8)}
 .sw .knob{left:var(--p);background:#3a3a3a;color:#888;transition:left .2s,background .2s,color .2s}
 .sw.on{background:#262626}
 .sw.on .knob{left:calc(100% - var(--k) - var(--p));background:#e6e6e6;color:#000}
@@ -48,7 +50,6 @@ body{margin:0 auto;font:18px/1.3 -apple-system,system-ui,sans-serif;background:#
 #err{display:none;color:#777;text-align:center;margin-top:24px;font-size:17px}
 </style>
 </head><body>
-<canvas id="pv" width="135" height="240"></canvas>
 <div class="strip" id="pals"></div>
 <div class="pad" id="controls"></div>
 <div id="err">Can't reach the board. Are you still on the Soft Wi-Fi?</div>
@@ -80,10 +81,16 @@ const to565 = (r, g, b) => {
   return (255 << 24) | ((b | b >> 5) << 16) | ((g | g >> 6) << 8) | (r | r >> 5);
 };
 
-const ctx = $('pv').getContext('2d');
-const img = ctx.createImageData(W, H);
-const px = new Uint32Array(img.data.buffer);
-const lut = new Uint32Array(256);
+const lut = new Uint32Array(256);      // selected palette, including any crossfade
+const idx = new Uint8Array(W * H);     // palette index per pixel, shared by every preview
+const views = [];                      // one canvas per palette
+
+function addView(canvas, i) {
+  const ctx = canvas.getContext('2d'), img = ctx.createImageData(W, H);
+  const own = new Uint32Array(256);
+  for (let j = 0; j < 256; j++) own[j] = to565(...sample(PALS[i], j));
+  views.push({canvas, ctx, img, px: new Uint32Array(img.data.buffer), lut: own});
+}
 const col = new Int32Array(W), row = new Int32Array(H), diag = new Int32Array(W + H);
 
 function localGoTo(i, now) {
@@ -121,9 +128,15 @@ function frame(now) {
   for (let i = 0; i < W + H; i++) diag[i] = isin(Math.trunc(f32(i * 2 * k)) + t2);
   for (let y = 0, o = 0; y < H; y++)
     for (let x = 0; x < W; x++, o++)
-      px[o] = lut[(((col[x] + row[y] + diag[x + y]) >> 2) + t) & 255];
-  ctx.putImageData(img, 0, 0);
-  $('pv').style.filter = `brightness(${S.brightness / 255})`;
+      idx[o] = (((col[x] + row[y] + diag[x + y]) >> 2) + t) & 255;
+
+  const filter = `brightness(${S.brightness / 255})`;
+  views.forEach((v, i) => {
+    const L = i === P.to ? lut : v.lut, px = v.px;
+    for (let o = 0; o < idx.length; o++) px[o] = L[idx[o]];
+    v.ctx.putImageData(v.img, 0, 0);
+    if (v.canvas.style.filter !== filter) v.canvas.style.filter = filter;
+  });
 }
 requestAnimationFrame(frame);
 
@@ -160,26 +173,36 @@ async function call(url) {
     if (!PALS.length) PALS = ns.palettes.map(p => p.colors.map(hex));
     sync(ns, sentAt);
     const now = Date.now();
+    ns.every = ns.auto ? ns.cycle : NEVER;
     if (S) for (const k in touched) if (now - touched[k] < HOLD_MS) ns[k] = S[k];
     S = ns;
     render();
   } catch (e) { $('err').style.display = 'block'; }
   finally { inflight--; }
 }
+const NEVER = 61;   // far right of the "change palette every" slider = don't auto-cycle
 const set = (k, v) => {
+  const now = Date.now();
+  if (k === 'every') {
+    const auto = v < NEVER;
+    S.every = v; S.auto = auto; if (auto) S.cycle = v;
+    touched.every = touched.auto = touched.cycle = now;
+    P.lastSwitch = performance.now();
+    render();
+    return call(`/api/set?auto=${auto ? 1 : 0}` + (auto ? `&cycle=${v}` : ''));
+  }
   S[k] = v;
-  touched[k] = Date.now();
+  touched[k] = now;
   if (k === 'palette') localGoTo(v, performance.now());
-  if (k === 'auto') P.lastSwitch = performance.now();
   render();
-  return call(`/api/set?${k}=${encodeURIComponent(k === 'auto' ? (v ? 1 : 0) : v)}`);
+  return call(`/api/set?${k}=${encodeURIComponent(v)}`);
 };
 
 // ---------------------------------------------------------------- UI
 const ICON = {
   speed: '<path d="M5 6l6 6-6 6M12 6l6 6-6 6"/>',
   zoom: '<circle cx="9" cy="14.5" r="4.5"/><circle cx="16.5" cy="7.5" r="2.5"/>',
-  cycle: '<circle cx="12" cy="12" r="8"/><path d="M12 8v4l3 2"/>',
+  every: '<circle cx="12" cy="12" r="8"/><path d="M12 8v4l3 2"/>',
   brightness: '<circle cx="12" cy="12" r="3.5"/><path d="M12 3v2M12 19v2M3 12h2M19 12h2M5.6 5.6L7 7M17 17l1.4 1.4M5.6 18.4L7 17M17 7l1.4-1.4"/>',
   auto: '<path d="M19 12a7 7 0 1 1-2.05-4.95"/><path d="M19 4v4h-4"/>',
 };
@@ -188,7 +211,7 @@ const svg = k => `<svg viewBox="0 0 24 24" width="22" height="22" fill="none" st
 const SLIDERS = {
   speed:      {min:0,   max:4,   step:0.05, fmt:v => v == 0 ? 'paused' : (+v).toFixed(2) + '×'},
   zoom:       {min:0.4, max:3,   step:0.05, fmt:v => (+v).toFixed(2) + '×'},
-  cycle:      {min:3,   max:60,  step:1,    fmt:v => v + 's'},
+  every:      {min:3,   max:61,  step:1,    fmt:v => v >= 61 ? 'never' : v + 's'},
   brightness: {min:5,   max:255, step:1,    fmt:v => Math.round(v / 2.55) + '%'},
 };
 
@@ -245,19 +268,34 @@ function makeSlider(k) {
 function paint(k) {
   const s = SLIDERS[k], el = s.el;
   const f = (S[k] - s.min) / (s.max - s.min);
-  const knob = el.querySelector('.knob'), pad = knob.offsetTop || 6, kw = knob.offsetWidth || 44;
+  const knob = el.querySelector('.knob'), pad = knob.offsetTop, kw = knob.offsetWidth || 48;
   knob.style.left = `calc(${pad}px + (100% - ${kw + 2 * pad}px) * ${f})`;
   el.querySelector('.fill').style.width = `calc(${kw + 2 * pad}px + (100% - ${kw + 2 * pad}px) * ${f})`;
-  el.querySelector('.v').textContent = s.fmt(S[k]);
-}
 
-let swEl;
+  // value sits just right of the knob, or just left of it when there's no room
+  const v = el.querySelector('.v'), w = el.clientWidth, gap = 14;
+  v.textContent = s.fmt(S[k]);
+  const knobLeft = pad + (w - kw - 2 * pad) * f, tw = v.offsetWidth;
+  const right = knobLeft + kw + gap;
+  const fits = right + tw + gap <= w;
+  v.style.left = (fits ? right : knobLeft - gap - tw) + 'px';
+  v.classList.toggle('onfill', !fits);
+}
+addEventListener('resize', () => { if (S) for (const k in SLIDERS) paint(k); });
+
 function build() {
   S.palettes.forEach((p, i) => {
-    const b = document.createElement('div');
+    const b = document.createElement('canvas');
     b.className = 'pal';
-    b.style.background = `linear-gradient(135deg,${p.colors.join(',')})`;
+    b.width = W; b.height = H;
     b.setAttribute('aria-label', p.name);
+    addView(b, i);
+    // Tapping an unselected one slides it to the center; the scroll handler then selects it.
+    b.onclick = () => {
+      if (b.classList.contains('on')) return;
+      const strip = $('pals');
+      strip.scrollTo({left: b.offsetLeft + b.offsetWidth / 2 - strip.clientWidth / 2, behavior: 'smooth'});
+    };
     $('pals').appendChild(b);
   });
   $('pals').addEventListener('scroll', onStripScroll, {passive: true});
@@ -276,16 +314,10 @@ function build() {
     $('controls').appendChild(r);
   };
 
-  swEl = document.createElement('div');
-  swEl.className = 'sw';
-  swEl.setAttribute('role', 'switch');
-  swEl.setAttribute('aria-label', 'Auto cycle');
-  swEl.innerHTML = `<div class="knob">${svg('auto')}</div>`;
-  swEl.onclick = () => set('auto', !S.auto);
 
   row(field('Speed', makeSlider('speed')));
   row(field('Blob size', makeSlider('zoom')));
-  row(field('Auto', swEl, true), field('Seconds per palette', makeSlider('cycle')));
+  row(field('Change palette every', makeSlider('every')));
   row(field('Brightness', makeSlider('brightness')));
 }
 
@@ -328,9 +360,6 @@ function render() {
       centered = S.palette;
     }
   }
-  swEl.classList.toggle('on', !!S.auto);
-  swEl.setAttribute('aria-checked', !!S.auto);
-  SLIDERS.cycle.el.classList.toggle('dim', !S.auto);
   for (const k in SLIDERS) paint(k);
 }
 
