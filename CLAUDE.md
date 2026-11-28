@@ -34,3 +34,7 @@ Serial monitor: `arduino-cli monitor -p <port> -c baudrate=115200`
 
 Adafruit GFX, Adafruit ST7735 and ST7789, Adafruit BusIO.
 The TFT needs `TFT_I2C_POWER` and `TFT_BACKLITE` driven HIGH before `tft.init(135, 240)`.
+
+## Gotchas
+
+- arduino-cli adds function declarations automatically, near the top of the file. Any struct used in a function signature has to be defined before the first function in the `.ino`, or the build fails with "does not name a type".
