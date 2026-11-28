@@ -81,7 +81,6 @@ const to565 = (r, g, b) => {
   return (255 << 24) | ((b | b >> 5) << 16) | ((g | g >> 6) << 8) | (r | r >> 5);
 };
 
-const lut = new Uint32Array(256);      // selected palette, including any crossfade
 const idx = new Uint8Array(W * H);     // palette index per pixel, shared by every preview
 const views = [];                      // one canvas per palette
 
@@ -113,15 +112,6 @@ function frame(now) {
   const nudge = P.drift * 0.1; P.drift -= nudge;
   P.phase = ((P.phase + 2 * S.speed * dt / 33 + nudge) % 512 + 512) % 512;
 
-  const mix = Math.min(256, Math.trunc((now - P.fadeStart) * 256 / P.fade));
-  const A = PALS[P.from], B = PALS[P.to];
-  for (let i = 0; i < 256; i++) {
-    const x = sample(A, i), y = sample(B, i);
-    lut[i] = to565(x[0] + Math.trunc((y[0] - x[0]) * mix / 256),
-                   x[1] + Math.trunc((y[1] - x[1]) * mix / 256),
-                   x[2] + Math.trunc((y[2] - x[2]) * mix / 256));
-  }
-
   const t = Math.trunc(P.phase), k = f32(1 / f32(S.zoom)), t2 = t >> 1;
   for (let x = 0; x < W; x++) col[x] = isin(Math.trunc(f32(x * 3 * k)) + t);
   for (let y = 0; y < H; y++) row[y] = isin(Math.trunc(f32(y * 2 * k)) - t) + isin(Math.trunc(f32(f32(y * k) / 2)) + t2);
@@ -132,7 +122,7 @@ function frame(now) {
 
   const filter = `brightness(${S.brightness / 255})`;
   views.forEach((v, i) => {
-    const L = i === P.to ? lut : v.lut, px = v.px;
+    const L = v.lut, px = v.px;   // each preview always shows its own palette (no crossfade)
     for (let o = 0; o < idx.length; o++) px[o] = L[idx[o]];
     v.ctx.putImageData(v.img, 0, 0);
     if (v.canvas.style.filter !== filter) v.canvas.style.filter = filter;
