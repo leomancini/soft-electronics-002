@@ -7,9 +7,9 @@ const char PAGE_HTML[] PROGMEM = R"HTML(<!doctype html>
 <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
 <title>Soft</title>
 <style>
-:root{color-scheme:dark;--sq:64px;--h:56px;--k:44px}
+:root{color-scheme:dark;--sq:64px;--h:56px;--k:44px;--p:6px}
 *{box-sizing:border-box;-webkit-tap-highlight-color:transparent}
-body{margin:0 auto;font:16px/1.3 -apple-system,system-ui,sans-serif;background:#000;color:#ddd;
+body{margin:0 auto;font:18px/1.3 -apple-system,system-ui,sans-serif;background:#000;color:#ddd;
   padding:28px 0 40px;max-width:480px;-webkit-user-select:none;user-select:none}
 .pad{padding:0 max(20px,env(safe-area-inset-right)) 0 max(20px,env(safe-area-inset-left))}
 
@@ -19,26 +19,33 @@ body{margin:0 auto;font:16px/1.3 -apple-system,system-ui,sans-serif;background:#
 /* palette scroller: squares, current one centered */
 .strip{position:relative;display:flex;gap:12px;overflow-x:auto;scroll-snap-type:x mandatory;scrollbar-width:none;
   padding:28px calc(50% - var(--sq)/2) 18px}
+.strip{-webkit-mask-image:linear-gradient(90deg,transparent,#000 28%,#000 72%,transparent);
+  mask-image:linear-gradient(90deg,transparent,#000 28%,#000 72%,transparent)}
 .strip::-webkit-scrollbar{display:none}
-.pal{flex:none;width:var(--sq);height:var(--sq);scroll-snap-align:center;border:0;padding:0;border-radius:14px;cursor:pointer;
+.pal{flex:none;width:var(--sq);height:var(--sq);scroll-snap-align:center;scroll-snap-stop:always;border-radius:14px;
   opacity:.3;transition:opacity .25s}
 .pal.on{opacity:1}
 
 /* chunky slider: a circle riding in a rounded track */
-.ctl{display:flex;gap:10px;margin-top:12px}
+.ctl{display:flex;gap:12px;margin-top:20px}
+.f{display:flex;flex-direction:column;gap:8px;flex:1;min-width:0}
+.f.fixed{flex:none}
+.lb{font-size:17px;color:#888;padding-left:6px}
 .sl,.sw{position:relative;height:var(--h);border-radius:calc(var(--h)/2);background:#141414;cursor:pointer;transition:opacity .2s,background .2s}
-.sl{flex:1;touch-action:pan-y}
+.sl,.sw{touch-action:none}
+/* invisible hit area larger than the visible track */
+.sl:before,.sw:before{content:"";position:absolute;inset:-14px -6px}
 .sl .fill{position:absolute;top:0;bottom:0;left:0;border-radius:calc(var(--h)/2);background:#262626}
-.knob{position:absolute;top:calc((var(--h) - var(--k))/2);width:var(--k);height:var(--k);border-radius:50%;
+.knob{position:absolute;top:var(--p);width:var(--k);height:var(--k);border-radius:50%;
   background:#e6e6e6;color:#000;display:grid;place-items:center;transition:transform .15s}
 .sl.drag .knob{transform:scale(1.08)}
-.sl .v{position:absolute;right:22px;top:0;line-height:var(--h);font-size:14px;color:#666;font-variant-numeric:tabular-nums;pointer-events:none}
-.sw{flex:none;width:calc(var(--h) + var(--k) - 4px)}
-.sw .knob{left:calc((var(--h) - var(--k))/2);background:#3a3a3a;color:#888;transition:left .2s,background .2s,color .2s}
+.sl .v{position:absolute;right:22px;top:0;line-height:var(--h);font-size:17px;color:#666;font-variant-numeric:tabular-nums;pointer-events:none}
+.sw{width:calc(2 * var(--k) + 2 * var(--p) - 4px)}
+.sw .knob{left:var(--p);background:#3a3a3a;color:#888;transition:left .2s,background .2s,color .2s}
 .sw.on{background:#262626}
-.sw.on .knob{left:calc(var(--k) - 4px);background:#e6e6e6;color:#000}
+.sw.on .knob{left:calc(100% - var(--k) - var(--p));background:#e6e6e6;color:#000}
 .dim{opacity:.35}
-#err{display:none;color:#777;text-align:center;margin-top:24px}
+#err{display:none;color:#777;text-align:center;margin-top:24px;font-size:17px}
 </style>
 </head><body>
 <canvas id="pv" width="135" height="240"></canvas>
@@ -247,14 +254,21 @@ function paint(k) {
 let swEl;
 function build() {
   S.palettes.forEach((p, i) => {
-    const b = document.createElement('button');
+    const b = document.createElement('div');
     b.className = 'pal';
     b.style.background = `linear-gradient(135deg,${p.colors.join(',')})`;
     b.setAttribute('aria-label', p.name);
-    b.onclick = () => { if (S.palette !== i) set('palette', i); };
     $('pals').appendChild(b);
   });
+  $('pals').addEventListener('scroll', onStripScroll, {passive: true});
 
+  const field = (label, el, fixed) => {
+    const f = document.createElement('div');
+    f.className = 'f' + (fixed ? ' fixed' : '');
+    f.innerHTML = `<span class="lb">${label}</span>`;
+    f.appendChild(el);
+    return f;
+  };
   const row = (...els) => {
     const r = document.createElement('div');
     r.className = 'ctl';
@@ -269,22 +283,50 @@ function build() {
   swEl.innerHTML = `<div class="knob">${svg('auto')}</div>`;
   swEl.onclick = () => set('auto', !S.auto);
 
-  row(makeSlider('speed'));
-  row(makeSlider('zoom'));
-  row(swEl, makeSlider('cycle'));
-  row(makeSlider('brightness'));
+  row(field('Speed', makeSlider('speed')));
+  row(field('Blob size', makeSlider('zoom')));
+  row(field('Auto', swEl, true), field('Seconds per palette', makeSlider('cycle')));
+  row(field('Brightness', makeSlider('brightness')));
 }
 
-let centered = -1;
+// Palette strip: whatever is swiped into the middle becomes the palette.
+let centered = -1, userScroll = false, progScrollUntil = 0, settleTimer;
+
+function nearestPal() {
+  const strip = $('pals'), mid = strip.scrollLeft + strip.clientWidth / 2;
+  let best = 0, bd = Infinity;
+  [...strip.children].forEach((b, i) => {
+    const d = Math.abs(b.offsetLeft + b.offsetWidth / 2 - mid);
+    if (d < bd) { bd = d; best = i; }
+  });
+  return best;
+}
+const highlight = i => [...$('pals').children].forEach((b, j) => b.classList.toggle('on', i === j));
+
+function onStripScroll() {
+  if (performance.now() < progScrollUntil) return;   // our own centering animation
+  userScroll = true;
+  highlight(nearestPal());
+  clearTimeout(settleTimer);
+  settleTimer = setTimeout(() => {
+    userScroll = false;
+    const i = nearestPal();
+    centered = i;
+    if (i !== S.palette) set('palette', i); else render();
+  }, 160);
+}
+
 function render() {
   if (!$('pals').children.length) build();
-  const pals = [...$('pals').children];
-  pals.forEach((b, i) => b.classList.toggle('on', i === S.palette));
-  if (centered !== S.palette) {
-    const strip = $('pals'), b = pals[S.palette];
-    strip.scrollTo({left: b.offsetLeft + b.offsetWidth / 2 - strip.clientWidth / 2,
-                    behavior: centered < 0 ? 'instant' : 'smooth'});
-    centered = S.palette;
+  if (!userScroll) {
+    highlight(S.palette);
+    if (centered !== S.palette) {
+      const strip = $('pals'), b = strip.children[S.palette];
+      progScrollUntil = performance.now() + (centered < 0 ? 100 : 800);
+      strip.scrollTo({left: b.offsetLeft + b.offsetWidth / 2 - strip.clientWidth / 2,
+                      behavior: centered < 0 ? 'instant' : 'smooth'});
+      centered = S.palette;
+    }
   }
   swEl.classList.toggle('on', !!S.auto);
   swEl.setAttribute('aria-checked', !!S.auto);
