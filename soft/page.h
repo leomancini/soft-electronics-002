@@ -67,7 +67,7 @@ const isin = a => SIN[a & 255];
 const f32 = Math.fround;
 
 let PALS = [];   // [[ [r,g,b], ... ], ...]
-const P = {from:0, to:0, fadeStart:0, lastSwitch:0, phase:0, drift:0, fade:2000};
+const P = {from:0, to:0, fadeStart:0, phase:0, drift:0, fade:2000};
 
 const hex = h => [1, 3, 5].map(i => parseInt(h.substr(i, 2), 16));
 function sample(p, i) {
@@ -93,7 +93,7 @@ function addView(canvas, i) {
 const col = new Int32Array(W), row = new Int32Array(H), diag = new Int32Array(W + H);
 
 function localGoTo(i, now) {
-  P.from = P.to; P.to = i; P.fadeStart = P.lastSwitch = now;
+  P.from = P.to; P.to = i; P.fadeStart = now;
 }
 
 let lastT = performance.now();
@@ -101,12 +101,6 @@ function frame(now) {
   requestAnimationFrame(frame);
   const dt = now - lastT; lastT = now;
   if (!S || !PALS.length) return;
-
-  if (S.auto && now - P.lastSwitch > S.cycle * 1000) {
-    localGoTo((P.to + 1) % PALS.length, now);
-    S.palette = P.to;
-    render();
-  }
 
   // advance like the board, easing out any drift reported by the last sync
   const nudge = P.drift * 0.1; P.drift -= nudge;
@@ -139,7 +133,6 @@ function sync(ns, sentAt) {
   if (!(Date.now() - (touched.palette || 0) < HOLD_MS)) {
     P.from = ns.from; P.to = ns.palette;
     P.fadeStart = now - half - ns.sinceFade;
-    P.lastSwitch = now - half - ns.sinceSwitch;
   }
   P.fade = ns.fade || 2000;
 }
@@ -163,24 +156,14 @@ async function call(url) {
     if (!PALS.length) PALS = ns.palettes.map(p => p.colors.map(hex));
     sync(ns, sentAt);
     const now = Date.now();
-    ns.every = ns.auto ? ns.cycle : NEVER;
     if (S) for (const k in touched) if (now - touched[k] < HOLD_MS) ns[k] = S[k];
     S = ns;
     render();
   } catch (e) { $('err').style.display = 'block'; }
   finally { inflight--; }
 }
-const NEVER = 61;   // far right of the "change palette every" slider = don't auto-cycle
 const set = (k, v) => {
   const now = Date.now();
-  if (k === 'every') {
-    const auto = v < NEVER;
-    S.every = v; S.auto = auto; if (auto) S.cycle = v;
-    touched.every = touched.auto = touched.cycle = now;
-    P.lastSwitch = performance.now();
-    render();
-    return call(`/api/set?auto=${auto ? 1 : 0}` + (auto ? `&cycle=${v}` : ''));
-  }
   S[k] = v;
   touched[k] = now;
   if (k === 'palette') localGoTo(v, performance.now());
@@ -192,16 +175,13 @@ const set = (k, v) => {
 const ICON = {
   speed: '<path d="M5 6l6 6-6 6M12 6l6 6-6 6"/>',
   zoom: '<circle cx="9" cy="14.5" r="4.5"/><circle cx="16.5" cy="7.5" r="2.5"/>',
-  every: '<circle cx="12" cy="12" r="8"/><path d="M12 8v4l3 2"/>',
   brightness: '<circle cx="12" cy="12" r="3.5"/><path d="M12 3v2M12 19v2M3 12h2M19 12h2M5.6 5.6L7 7M17 17l1.4 1.4M5.6 18.4L7 17M17 7l1.4-1.4"/>',
-  auto: '<path d="M19 12a7 7 0 1 1-2.05-4.95"/><path d="M19 4v4h-4"/>',
 };
 const svg = k => `<svg viewBox="0 0 24 24" width="22" height="22" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round">${ICON[k]}</svg>`;
 
 const SLIDERS = {
   speed:      {min:0,   max:4,   step:0.05, fmt:v => v == 0 ? 'paused' : (+v).toFixed(2) + '×'},
   zoom:       {min:0.4, max:3,   step:0.05, fmt:v => (+v).toFixed(2) + '×'},
-  every:      {min:3,   max:61,  step:1,    fmt:v => v >= 61 ? 'never' : v + 's'},
   brightness: {min:5,   max:255, step:1,    fmt:v => Math.round(v / 2.55) + '%'},
 };
 
@@ -307,7 +287,6 @@ function build() {
 
   row(field('Speed', makeSlider('speed')));
   row(field('Blob size', makeSlider('zoom')));
-  row(field('Change palette every', makeSlider('every')));
   row(field('Brightness', makeSlider('brightness')));
 }
 

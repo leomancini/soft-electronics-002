@@ -29,7 +29,7 @@
 #define W 135
 #define H 240
 #define FRAME_MS 33   // ~30 fps cap
-#define FADE_MS 2000  // crossfade between palettes
+#define FADE_MS 0     // crossfade between palettes (0 = switch instantly)
 
 Adafruit_ST7789 tft(TFT_CS, TFT_DC, TFT_RST);
 GFXcanvas16 canvas(W, H);
@@ -54,16 +54,14 @@ const int NPAL = sizeof(palettes) / sizeof(palettes[0]);
 // ---- user-controllable settings (persisted)
 struct Settings {
   int palette = 0;
-  bool autoCycle = false;
   float speed = 1.0f;     // 0 = paused
   float zoom = 1.0f;      // >1 = bigger blobs
-  int cycleSec = 10;      // seconds per palette when auto-cycling
   int brightness = 255;   // backlight 0..255
 } cfg;
 
 // ---- animation state
 int fromPal = 0, toPal = 0;
-uint32_t fadeStart = 0, lastSwitch = 0;
+uint32_t fadeStart = 0;
 float phase = 0;          // advances 2*speed per 33 ms, wrapped to 0..512
 uint32_t lastFrame = 0;
 bool dirty = false;
@@ -118,7 +116,7 @@ void drawPlasma() {
 void goToPalette(int p) {
   fromPal = toPal;
   toPal = p;
-  fadeStart = lastSwitch = millis();
+  fadeStart = millis();
   cfg.palette = p;
 }
 
@@ -126,10 +124,8 @@ void goToPalette(int p) {
 void loadSettings() {
   prefs.begin("soft", true);
   cfg.palette = constrain(prefs.getInt("pal", 0), 0, NPAL - 1);
-  cfg.autoCycle = prefs.getBool("autocycle", false);
   cfg.speed = prefs.getFloat("speed", 1.0f);
   cfg.zoom = prefs.getFloat("zoom", 1.0f);
-  cfg.cycleSec = prefs.getInt("cycle", 10);
   cfg.brightness = prefs.getInt("bright", 255);
   prefs.end();
 }
@@ -137,10 +133,8 @@ void loadSettings() {
 void saveSettings() {
   prefs.begin("soft", false);
   prefs.putInt("pal", cfg.palette);
-  prefs.putBool("autocycle", cfg.autoCycle);
   prefs.putFloat("speed", cfg.speed);
   prefs.putFloat("zoom", cfg.zoom);
-  prefs.putInt("cycle", cfg.cycleSec);
   prefs.putInt("bright", cfg.brightness);
   prefs.end();
 }
@@ -155,13 +149,10 @@ void sendState() {
   s += "{\"palette\":" + String(toPal);
   s += ",\"from\":" + String(fromPal);
   s += ",\"sinceFade\":" + String(now - fadeStart);
-  s += ",\"sinceSwitch\":" + String(now - lastSwitch);
   s += ",\"phase\":" + String(phase, 3);
   s += ",\"fade\":" + String(FADE_MS);
-  s += ",\"auto\":" + String(cfg.autoCycle ? "true" : "false");
   s += ",\"speed\":" + String(cfg.speed, 2);
   s += ",\"zoom\":" + String(cfg.zoom, 2);
-  s += ",\"cycle\":" + String(cfg.cycleSec);
   s += ",\"brightness\":" + String(cfg.brightness);
   s += ",\"palettes\":[";
   for (int i = 0; i < NPAL; i++) {
@@ -185,13 +176,8 @@ void handleSet() {
     int p = constrain(server.arg("palette").toInt(), 0, NPAL - 1);
     if (p != toPal) goToPalette(p);
   }
-  if (server.hasArg("auto")) {
-    cfg.autoCycle = server.arg("auto") == "1";
-    lastSwitch = millis();
-  }
   if (server.hasArg("speed")) cfg.speed = constrain(server.arg("speed").toFloat(), 0.0f, 4.0f);
   if (server.hasArg("zoom")) cfg.zoom = constrain(server.arg("zoom").toFloat(), 0.4f, 3.0f);
-  if (server.hasArg("cycle")) cfg.cycleSec = constrain(server.arg("cycle").toInt(), 3, 120);
   if (server.hasArg("brightness")) {
     cfg.brightness = constrain(server.arg("brightness").toInt(), 0, 255);
     analogWrite(TFT_BACKLITE, cfg.brightness);
@@ -250,7 +236,7 @@ void setup() {
 
   for (int i = 0; i < 256; i++) sinT[i] = (int8_t)(127 * sinf(i * 2 * PI / 256));
   fromPal = toPal = cfg.palette;
-  fadeStart = lastSwitch = millis() - FADE_MS;
+  fadeStart = millis() - FADE_MS;
   lastFrame = millis();
 
   // Access point + captive portal
@@ -277,10 +263,9 @@ void loop() {
   dns.processNextRequest();
   server.handleClient();
 
-  if (cfg.autoCycle && t0 - lastSwitch > (uint32_t)cfg.cycleSec * 1000) goToPalette((toPal + 1) % NPAL);
   if (dirty && t0 - dirtyAt > 2000) { saveSettings(); dirty = false; }
 
-  int mix = min<uint32_t>(256, (t0 - fadeStart) * 256 / FADE_MS);
+  int mix = FADE_MS ? min<uint32_t>(256, (t0 - fadeStart) * 256 / FADE_MS) : 256;
   buildLut(palettes[fromPal], palettes[toPal], mix);
 
   // time-based so the web preview can run the same clock
