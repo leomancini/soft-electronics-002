@@ -101,7 +101,7 @@ def query(device):
     reply = command(device, "id", "id ")
     if not reply:
         return None, None
-    parts = reply.split()   # id 2-431 mac 90:da:...
+    parts = reply.split()   # id 2-431 mac aa:bb:cc:dd:ee:ff
     return parts[1], parts[3] if len(parts) > 3 else None
 
 
