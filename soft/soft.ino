@@ -141,41 +141,48 @@ void drawBattery() {
   canvas.fillRoundRect(x0, y0, pw, ph, 8, ST77XX_BLACK);
 
   int bx = x0 + (pw - bw - nub) / 2 + 1, by = y0 + (ph - contentH) / 2;
-  canvas.drawRoundRect(bx, by, bw, bh, 5, ST77XX_WHITE);
-  canvas.drawRoundRect(bx + 1, by + 1, bw - 2, bh - 2, 4, ST77XX_WHITE);   // 2px outline
+  // Outline: a 2px ring made of two concentric rounded rects (outer r5, inner r3), so the
+  // body inside it has corners concentric with the outline.
+  canvas.fillRoundRect(bx, by, bw, bh, 5, ST77XX_WHITE);
+  canvas.fillRoundRect(bx + 2, by + 2, bw - 4, bh - 4, 3, ST77XX_BLACK);
   canvas.fillRoundRect(bx + bw + 1, by + 5, 3, bh - 10, 1, ST77XX_WHITE);
-  int ix = bx + 3, iy = by + 3, iw = bw - 6, ih = bh - 6;
-  int shown = pct;
-  int fillEnd = ix + iw * shown / 100;
-  canvas.fillRect(ix, iy, fillEnd - ix, ih, ST77XX_WHITE);
+  int ix = bx + 2, iy = by + 2, iw = bw - 4, ih = bh - 4;   // body, flush with the ring
+  int fillEnd = ix + iw * pct / 100;
 
-  // While charging, a soft, angled gray band sweeps left to right through the white fill.
-  if (charging() && fillEnd - ix > 2) {
-    const float band = 6, slant = 0.7f;   // slant: px of horizontal shift per row
+  // Shimmer: while charging, a soft, angled gray band sweeps left to right through the fill.
+  bool shimmer = charging() && fillEnd - ix > 2;
+  const float band = 14, slant = 0.7f;   // slant: px of horizontal shift per row
+  float c = 0;
+  if (shimmer) {
     float t = (millis() % 1400) / 1400.0f;
     float span = fillEnd - ix + 2 * band + slant * ih;
-    float c = ix - band - slant * ih + t * span;   // travels fully past both ends
-    for (int y = iy; y < iy + ih; y++)
-      for (int x = ix; x < fillEnd; x++) {
-        float d = fabsf(x + 0.5f - (c + slant * (iy + ih - 1 - y))) / band;   // leans right going up
-        if (d >= 1) continue;
-        uint8_t v = 255 - (uint8_t)(110 * (1 - d * d));
-        canvas.drawPixel(x, y, rgb(v, v, v));
-      }
+    c = ix - band - slant * ih + t * span;   // travels fully past both ends
   }
 
-  if (plugged) {
-    // big macOS-style bolt centered in the battery body, inverted against the fill so it
-    // always shows; it's taller than the body, so its tips are cut off
-    float cx = ix + iw / 2.0f, cy = iy + ih / 2.0f, k = ih / 7.0f;   // overflows; clipped to the body
-    for (int y = iy; y < iy + ih; y++)
-      for (int x = ix; x < ix + iw; x++) {
-        float px = x + 0.5f - cx, py = y + 0.5f - cy;
-        if (inTri(px, py, 1.8f * k, -5.2f * k, -3.0f * k, 1.0f * k, 0.9f * k, 1.0f * k) ||
-            inTri(px, py, -1.8f * k, 5.2f * k, 3.0f * k, -1.0f * k, -0.9f * k, -1.0f * k))
-          canvas.drawPixel(x, y, x < fillEnd ? ST77XX_BLACK : ST77XX_WHITE);
+  // Bolt: big macOS-style, centered in the body, inverted against the fill so it always
+  // shows; it's taller than the body, so its tips are cut off.
+  float bcx = ix + iw / 2.0f, bcy = iy + ih / 2.0f, k = ih / 7.0f;
+
+  // Paint the body pixel by pixel. Pixels the ring already covers (its rounded inner
+  // corners) are white and skipped, which keeps the fill concentric with the outline.
+  for (int y = iy; y < iy + ih; y++)
+    for (int x = ix; x < ix + iw; x++) {
+      if (canvas.getPixel(x, y) != ST77XX_BLACK) continue;
+      bool filled = x < fillEnd;
+      uint16_t col = filled ? ST77XX_WHITE : ST77XX_BLACK;
+      if (filled && shimmer) {
+        float d = fabsf(x + 0.5f - (c + slant * (iy + ih - 1 - y))) / band;   // leans right going up
+        if (d < 1) {
+          uint8_t v = 255 - (uint8_t)(140 * 0.5f * (1 + cosf(PI * d)));   // cosine falloff, darkest ~#737373
+          col = rgb(v, v, v);
+        }
       }
-  }
+      float px = x + 0.5f - bcx, py = y + 0.5f - bcy;
+      if (plugged && (inTri(px, py, 1.8f * k, -5.2f * k, -3.0f * k, 1.0f * k, 0.9f * k, 1.0f * k) ||
+                      inTri(px, py, -1.8f * k, 5.2f * k, 3.0f * k, -1.0f * k, -0.9f * k, -1.0f * k)))
+        col = filled ? ST77XX_BLACK : ST77XX_WHITE;
+      canvas.drawPixel(x, y, col);
+    }
 
   canvas.setTextSize(2);
   canvas.setTextColor(ST77XX_WHITE);
