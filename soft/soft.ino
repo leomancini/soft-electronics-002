@@ -14,6 +14,10 @@
 #include <ESPmDNS.h>
 #include <Preferences.h>
 #include <esp_mac.h>
+#include <Wire.h>
+#include <Adafruit_MAX1704X.h>
+#include <Adafruit_LC709203F.h>
+#include "tusb.h"
 #include "page.h"
 
 // Wi-Fi credentials live in secrets.h (gitignored). Without it the AP is open.
@@ -71,6 +75,91 @@ float phase = 0;          // advances 2*speed per 33 ms, wrapped to 0..512
 uint32_t lastFrame = 0;
 bool dirty = false;
 uint32_t dirtyAt = 0;
+
+// ---- battery (the Feather has a MAX17048 or, on older boards, an LC709203F)
+#define GAUGE_NONE 0
+#define GAUGE_MAX 1
+#define GAUGE_LC 2
+Adafruit_MAX17048 maxlipo;
+Adafruit_LC709203F lc;
+int gauge = GAUGE_NONE;
+float batPct = -1, batVolt = 0, batRate = 0;   // rate in %/hour (MAX17048 only)
+bool plugged = false;
+uint32_t lastBat = 0;
+
+void beginGauge() {
+  Wire.begin();
+  if (maxlipo.begin()) {
+    gauge = GAUGE_MAX;
+  } else if (lc.begin()) {
+    gauge = GAUGE_LC;
+    lc.setPackSize(LC709203F_APA_500MAH);
+  }
+}
+
+// Plugged in = USB host connected, or the gauge sees the battery charging
+// (covers wall chargers, which don't enumerate over USB).
+void readBattery() {
+  if (gauge == GAUGE_MAX) {
+    batVolt = maxlipo.cellVoltage();
+    batPct = maxlipo.cellPercent();
+    batRate = maxlipo.chargeRate();
+  } else if (gauge == GAUGE_LC) {
+    batVolt = lc.cellVoltage();
+    batPct = lc.cellPercent();
+  }
+  bool present = gauge != GAUGE_NONE && batVolt > 2.5f && !isnan(batPct);
+  if (!present) batPct = -1;
+  plugged = present && (tud_mounted() || batRate > 0.5f);
+}
+
+static bool inTri(float px, float py, float ax, float ay, float bx, float by, float cx, float cy) {
+  float d1 = (px - bx) * (ay - by) - (ax - bx) * (py - by);
+  float d2 = (px - cx) * (by - cy) - (bx - cx) * (py - cy);
+  float d3 = (px - ax) * (cy - ay) - (cx - ax) * (py - ay);
+  bool neg = d1 < 0 || d2 < 0 || d3 < 0, pos = d1 > 0 || d2 > 0 || d3 > 0;
+  return !(neg && pos);
+}
+
+// Badge centered on screen: battery icon with a bolt, charge % below it
+void drawBattery() {
+  int pct = constrain((int)roundf(batPct), 0, 100);
+  char txt[6];
+  snprintf(txt, sizeof txt, "%d%%", pct);
+  const int bw = 34, bh = 18, nub = 4, th = 14, pad = 14, gap = 14;
+  int tw = strlen(txt) * 12 - 2;
+  int contentH = bh + gap + th;
+  int side = max(max(bw + nub, tw), contentH) + 2 * pad;   // square badge
+  int pw = side, ph = side;
+  int x0 = (W - pw) / 2 + 1, y0 = (H - ph) / 2;   // centered on screen (+1 px looks centered on the device)
+  canvas.fillRoundRect(x0, y0, pw, ph, 8, ST77XX_BLACK);
+
+  int bx = x0 + (pw - bw - nub) / 2 + 1, by = y0 + (ph - contentH) / 2;
+  canvas.drawRoundRect(bx, by, bw, bh, 5, ST77XX_WHITE);
+  canvas.drawRoundRect(bx + 1, by + 1, bw - 2, bh - 2, 4, ST77XX_WHITE);   // 2px outline
+  canvas.fillRoundRect(bx + bw + 1, by + 5, 3, bh - 10, 1, ST77XX_WHITE);
+  int ix = bx + 3, iy = by + 3, iw = bw - 6, ih = bh - 6;
+  int fillEnd = ix + iw * pct / 100;
+  canvas.fillRect(ix, iy, fillEnd - ix, ih, ST77XX_WHITE);
+
+  if (plugged) {
+    // big macOS-style bolt centered in the battery body, inverted against the fill so it
+    // always shows; it's taller than the body, so its tips are cut off
+    float cx = ix + iw / 2.0f, cy = iy + ih / 2.0f, k = ih / 7.0f;   // overflows; clipped to the body
+    for (int y = iy; y < iy + ih; y++)
+      for (int x = ix; x < ix + iw; x++) {
+        float px = x + 0.5f - cx, py = y + 0.5f - cy;
+        if (inTri(px, py, 1.8f * k, -5.2f * k, -3.0f * k, 1.0f * k, 0.9f * k, 1.0f * k) ||
+            inTri(px, py, -1.8f * k, 5.2f * k, 3.0f * k, -1.0f * k, -0.9f * k, -1.0f * k))
+          canvas.drawPixel(x, y, x < fillEnd ? ST77XX_BLACK : ST77XX_WHITE);
+      }
+  }
+
+  canvas.setTextSize(2);
+  canvas.setTextColor(ST77XX_WHITE);
+  canvas.setCursor(x0 + (pw - tw) / 2, by + bh + gap);
+  canvas.print(txt);
+}
 
 int8_t sinT[256];
 inline int8_t isin(int a) { return sinT[a & 255]; }
@@ -168,7 +257,10 @@ void handleSerial() {
     char c = Serial.read();
     if (c != '\n' && c != '\r') { if (line.length() < 32) line += c; continue; }
     line.trim();
-    if (line == "id") {
+    if (line == "bat") {
+      Serial.printf("bat gauge %d pct %.1f volt %.3f rate %.2f usb %d plugged %d\n",
+                    gauge, batPct, batVolt, batRate, (int)tud_mounted(), (int)plugged);
+    } else if (line == "id") {
       Serial.printf("id %d-%d mac %s\n", SERIES, boardId, macString().c_str());
     } else if (line.startsWith("id ")) {
       int n = line.substring(3).toInt();
@@ -280,6 +372,9 @@ void setup() {
   analogWrite(TFT_BACKLITE, cfg.brightness);
   delay(10);
 
+  beginGauge();
+  readBattery();
+
   tft.init(135, 240);
   tft.setSPISpeed(40000000);
   tft.setRotation(0);   // screen is mounted rotated; 0 = upright, portrait 135x240
@@ -324,6 +419,8 @@ void loop() {
   phase = fmodf(phase + 2 * cfg.speed * (t0 - lastFrame) / 33.0f, 512.0f);
   lastFrame = t0;
   drawPlasma();
+  if (t0 - lastBat > 2000) { readBattery(); lastBat = t0; }
+  if (plugged) drawBattery();   // plugged in (USB host or actively charging)
   tft.drawRGBBitmap(0, 0, canvas.getBuffer(), W, H);
 
   uint32_t dt = millis() - t0;
