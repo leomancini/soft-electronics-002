@@ -41,7 +41,8 @@ The TFT needs `TFT_I2C_POWER` and `TFT_BACKLITE` driven HIGH before `tft.init(13
 
 ## Soft sketch (`soft/`)
 
-- Runs a plasma animation on the TFT. The board is a permanent Wi-Fi access point named **Soft**, with a captive portal that sends visitors to the control page at **http://soft.local** (http://192.168.4.1 also works).
+- Runs a plasma animation on the TFT. Each board is a permanent Wi-Fi access point named **Soft Series 2-<ID>** (this series always starts with 2), with a captive portal that sends visitors to the control page at **http://soft.local** (http://192.168.4.1 also works).
+- **Flash boards with `tools/flash`, not bare arduino-cli.** It builds once, flashes every connected Feather, and gives each one an ID over USB serial (`id` / `id <n>` commands). The ID is stored in the board's NVS and in `tools/boards.json`, a gitignored registry keyed by MAC. Known boards keep their ID; new ones get a random unused 3-digit ID. Use `tools/flash --id 431` to pick an ID, `--no-upload` to only set IDs, and `--list` / `--registry` to inspect.
 - Wi-Fi credentials live in `soft/secrets.h`, which is gitignored; `soft/secrets.example.h` is the template. If `secrets.h` is missing, the network is open.
 - `page.h` holds the control page. Its preview reimplements the firmware's plasma math in JS. **If you change `drawPlasma()`, `buildLut()` or the palettes, change the JS copy to match.**
 - Settings persist in NVS (Preferences namespace `soft`), saved 2 seconds after the last change.

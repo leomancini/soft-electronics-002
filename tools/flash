@@ -1,0 +1,188 @@
+#!/usr/bin/env python3
+"""Flash Soft Series 2 boards (Adafruit Feather ESP32-S3 TFT) and give each one an ID.
+
+Each board's Wi-Fi network is "Soft Series 2-<ID>". IDs are stored on the board
+(NVS) and in tools/boards.json, a local registry keyed by MAC address. It's
+gitignored so MACs stay out of the public repo.
+
+  tools/flash               build once, flash every connected board. Known boards
+                            keep their ID; new ones get a random unused 3-digit ID.
+  tools/flash --id 431      flash the one connected board and make it 2-431
+  tools/flash --no-upload   only (re)assign IDs, without flashing firmware
+  tools/flash --list        show connected boards and their IDs
+  tools/flash --registry    show every board in the registry
+"""
+
+import argparse
+import datetime
+import json
+import random
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+try:
+    import serial
+    from serial.tools import list_ports
+except ImportError:
+    sys.exit("pyserial is required: pip3 install pyserial")
+
+ROOT = Path(__file__).resolve().parent.parent
+SKETCH = ROOT / "soft"
+BUILD = ROOT / "build" / "soft"
+REGISTRY = Path(__file__).resolve().parent / "boards.json"
+FQBN = "esp32:esp32:adafruit_feather_esp32s3_tft"
+SERIES = 2
+ADAFRUIT_VID = 0x239A
+
+
+def find_boards():
+    return [p for p in list_ports.comports()
+            if p.vid == ADAFRUIT_VID and "ESP32-S3 TFT" in (p.product or "")]
+
+
+def load_registry():
+    return json.loads(REGISTRY.read_text()) if REGISTRY.exists() else {}
+
+
+def save_registry(reg):
+    REGISTRY.write_text(json.dumps(reg, indent=2, sort_keys=True) + "\n")
+
+
+def new_id(reg, taken=()):
+    used = {b["id"] for b in reg.values()} | set(taken)
+    free = [n for n in range(100, 1000) if n not in used]
+    if not free:
+        sys.exit("No free 3-digit IDs left")
+    return random.choice(free)
+
+
+def run(cmd):
+    r = subprocess.run(cmd, capture_output=True, text=True)
+    if r.returncode != 0:
+        print(r.stdout[-2000:], r.stderr[-2000:], sep="\n")
+        sys.exit(f"Failed: {' '.join(cmd[:3])} ...")
+    return r.stdout
+
+
+def wait_for_port(serial_hint, old_device, timeout=15):
+    """After an upload or restart the port can come back under a new name."""
+    end = time.time() + timeout
+    while time.time() < end:
+        for p in find_boards():
+            if p.device == old_device or (serial_hint and p.serial_number == serial_hint):
+                return p.device
+        time.sleep(0.3)
+    return None
+
+
+def command(device, line, expect, timeout=8):
+    """Send a line to the board and return the first reply line starting with `expect`."""
+    end = time.time() + timeout
+    while time.time() < end:
+        try:
+            with serial.Serial(device, 115200, timeout=0.5) as s:
+                s.reset_input_buffer()
+                s.write((line + "\n").encode())
+                stop = time.time() + 2
+                while time.time() < stop:
+                    reply = s.readline().decode(errors="replace").strip()
+                    if reply.startswith(expect):
+                        return reply
+        except (serial.SerialException, OSError):
+            pass
+        time.sleep(0.5)
+    return None
+
+
+def query(device):
+    """-> (id string like '2-431', mac) or (None, None)"""
+    reply = command(device, "id", "id ")
+    if not reply:
+        return None, None
+    parts = reply.split()   # id 2-431 mac 90:da:...
+    return parts[1], parts[3] if len(parts) > 3 else None
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("--id", type=int, help="ID to give the (single) connected board")
+    ap.add_argument("--no-upload", action="store_true", help="only assign IDs, don't flash firmware")
+    ap.add_argument("--list", action="store_true", help="show connected boards")
+    ap.add_argument("--registry", action="store_true", help="show the board registry")
+    args = ap.parse_args()
+
+    reg = load_registry()
+
+    if args.registry:
+        for mac, b in sorted(reg.items(), key=lambda kv: kv[1]["id"]):
+            print(f"Soft Series {SERIES}-{b['id']}  {mac}  last flashed {b.get('last_flashed', '?')}")
+        return
+
+    boards = find_boards()
+    if not boards:
+        sys.exit("No Feather ESP32-S3 TFT connected")
+
+    if args.list:
+        for p in boards:
+            ident, mac = query(p.device)
+            print(f"{p.device}  {('Soft Series ' + ident) if ident else 'no Soft firmware / no reply'}  {mac or ''}")
+        return
+
+    if args.id is not None:
+        if len(boards) != 1:
+            sys.exit(f"--id needs exactly one board connected ({len(boards)} found)")
+        if not 1 <= args.id <= 99999:
+            sys.exit("--id must be between 1 and 99999")
+        clash = [m for m, b in reg.items() if b["id"] == args.id]
+        if clash:
+            print(f"Note: ID {args.id} was registered to {clash[0]}; reassigning it to this board.")
+
+    if not args.no_upload:
+        print(f"Building {SKETCH.name} ...")
+        run(["arduino-cli", "compile", "--fqbn", FQBN, "--output-dir", str(BUILD), str(SKETCH)])
+
+    assigned = []
+    for p in boards:
+        device, hint = p.device, p.serial_number
+        if not args.no_upload:
+            print(f"Flashing {device} ...")
+            run(["arduino-cli", "upload", "--fqbn", FQBN, "-p", device, "--input-dir", str(BUILD)])
+            device = wait_for_port(hint, device) or sys.exit(f"{p.device} didn't come back after upload")
+
+        ident, mac = query(device)
+        if not mac:
+            sys.exit(f"{device}: no reply from the board's ID command")
+
+        if args.id is not None:
+            want = args.id
+            for m in [m for m, b in reg.items() if b["id"] == want and m != mac]:
+                del reg[m]
+        elif mac in reg:
+            want = reg[mac]["id"]
+        else:
+            want = new_id(reg, assigned)
+        assigned.append(want)
+
+        if ident != f"{SERIES}-{want}":
+            if not command(device, f"id {want}", "ok "):
+                sys.exit(f"{device}: board didn't accept the ID")
+            time.sleep(1.5)   # board restarts
+            device = wait_for_port(hint, device) or device
+            ident, _ = query(device)
+            if ident != f"{SERIES}-{want}":
+                sys.exit(f"{device}: board reports {ident}, expected {SERIES}-{want}")
+
+        today = datetime.date.today().isoformat()
+        entry = reg.setdefault(mac, {"id": want, "first_flashed": today})
+        entry["id"] = want
+        entry["last_flashed"] = today
+        save_registry(reg)
+        print(f"  {device}: Soft Series {ident}  ({mac})")
+
+    print("Done.")
+
+
+if __name__ == "__main__":
+    main()

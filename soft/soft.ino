@@ -13,15 +13,20 @@
 #include <DNSServer.h>
 #include <ESPmDNS.h>
 #include <Preferences.h>
+#include <esp_mac.h>
 #include "page.h"
 
 // Wi-Fi credentials live in secrets.h (gitignored). Without it the AP is open.
 #if __has_include("secrets.h")
 #include "secrets.h"
 #endif
-#ifndef AP_SSID
-#define AP_SSID "Soft"
-#endif
+
+// Each board has an ID; its Wi-Fi network is "Soft Series <SERIES>-<ID>".
+// The ID lives in NVS, so uploads keep it. tools/flash sets it over USB serial
+// ("id <n>"); until then one is derived from the MAC.
+#define SERIES 2
+int boardId = 0;
+String apName;
 #ifndef AP_PASS
 #define AP_PASS ""
 #endif
@@ -139,6 +144,49 @@ void saveSettings() {
   prefs.end();
 }
 
+void loadBoardId() {
+  prefs.begin("board", true);
+  boardId = prefs.getInt("id", 0);
+  prefs.end();
+  if (boardId <= 0) boardId = 100 + (int)(ESP.getEfuseMac() % 900);
+}
+
+String macString() {
+  uint8_t m[6];
+  esp_efuse_mac_get_default(m);
+  char buf[18];
+  snprintf(buf, sizeof buf, "%02x:%02x:%02x:%02x:%02x:%02x", m[0], m[1], m[2], m[3], m[4], m[5]);
+  return buf;
+}
+
+// USB serial commands used by tools/flash:
+//   id        -> "id <series>-<id> mac <mac>"
+//   id <n>    -> saves the ID, replies "ok <series>-<n>", restarts
+void handleSerial() {
+  static String line;
+  while (Serial.available()) {
+    char c = Serial.read();
+    if (c != '\n' && c != '\r') { if (line.length() < 32) line += c; continue; }
+    line.trim();
+    if (line == "id") {
+      Serial.printf("id %d-%d mac %s\n", SERIES, boardId, macString().c_str());
+    } else if (line.startsWith("id ")) {
+      int n = line.substring(3).toInt();
+      if (n > 0 && n < 100000) {
+        prefs.begin("board", false);
+        prefs.putInt("id", n);
+        prefs.end();
+        Serial.printf("ok %d-%d\n", SERIES, n);
+        Serial.flush();
+        delay(100);
+        ESP.restart();
+      }
+      Serial.println("err bad id");
+    }
+    line = "";
+  }
+}
+
 void markDirty() { dirty = true; dirtyAt = millis(); }
 
 // ---- web
@@ -146,7 +194,8 @@ void sendState() {
   String s;
   s.reserve(1400);
   uint32_t now = millis();
-  s += "{\"palette\":" + String(toPal);
+  s += "{\"id\":\"" + String(SERIES) + "-" + String(boardId) + "\"";
+  s += ",\"palette\":" + String(toPal);
   s += ",\"from\":" + String(fromPal);
   s += ",\"sinceFade\":" + String(now - fadeStart);
   s += ",\"phase\":" + String(phase, 3);
@@ -221,6 +270,8 @@ void setup() {
   digitalWrite(LED_BUILTIN, LOW);
 
   loadSettings();
+  loadBoardId();
+  apName = "Soft Series " + String(SERIES) + "-" + String(boardId);
 
   // TFT power + backlight
   pinMode(TFT_I2C_POWER, OUTPUT);
@@ -242,7 +293,7 @@ void setup() {
   // Access point + captive portal
   WiFi.mode(WIFI_AP);
   WiFi.softAPConfig(IPAddress(192, 168, 4, 1), IPAddress(192, 168, 4, 1), IPAddress(255, 255, 255, 0));
-  WiFi.softAP(AP_SSID, strlen(AP_PASS) >= 8 ? AP_PASS : nullptr);
+  WiFi.softAP(apName.c_str(), strlen(AP_PASS) >= 8 ? AP_PASS : nullptr);
   WiFi.setSleep(false);
   dns.start(53, "*", WiFi.softAPIP());
   MDNS.begin(HOSTNAME);
@@ -254,7 +305,7 @@ void setup() {
   server.onNotFound(handleNotFound);
   server.begin();
 
-  Serial.printf("AP \"%s\" up at %s\n", AP_SSID, WiFi.softAPIP().toString().c_str());
+  Serial.printf("AP \"%s\" up at %s\n", apName.c_str(), WiFi.softAPIP().toString().c_str());
 }
 
 void loop() {
@@ -262,6 +313,7 @@ void loop() {
 
   dns.processNextRequest();
   server.handleClient();
+  handleSerial();
 
   if (dirty && t0 - dirtyAt > 2000) { saveSettings(); dirty = false; }
 

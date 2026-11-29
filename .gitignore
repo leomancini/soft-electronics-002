@@ -3,3 +3,4 @@ build/
 *.bin
 *.elf
 soft/secrets.h
+tools/boards.json
