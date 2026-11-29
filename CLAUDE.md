@@ -32,7 +32,7 @@ Serial monitor: `arduino-cli monitor -p <port> -c baudrate=115200`
 
 ## Libraries
 
-Adafruit GFX, Adafruit ST7735 and ST7789, Adafruit BusIO.
+Adafruit GFX, Adafruit ST7735 and ST7789, Adafruit BusIO, Adafruit MAX1704X, Adafruit LC709203F (battery gauge).
 The TFT needs `TFT_I2C_POWER` and `TFT_BACKLITE` driven HIGH before `tft.init(135, 240)`.
 
 ## Gotchas
