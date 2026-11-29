@@ -122,6 +122,12 @@ static bool inTri(float px, float py, float ax, float ay, float bx, float by, fl
 }
 
 // Badge centered on screen: battery icon with a bolt, charge % below it
+// The gauge's charge rate lags by minutes, so USB power below full counts as charging;
+// the rate still catches wall chargers (which don't show up as a USB host).
+bool charging() {
+  return plugged && batPct < 99 && (tud_mounted() || batRate > 0.5f);
+}
+
 void drawBattery() {
   int pct = constrain((int)roundf(batPct), 0, 100);
   char txt[6];
@@ -139,8 +145,24 @@ void drawBattery() {
   canvas.drawRoundRect(bx + 1, by + 1, bw - 2, bh - 2, 4, ST77XX_WHITE);   // 2px outline
   canvas.fillRoundRect(bx + bw + 1, by + 5, 3, bh - 10, 1, ST77XX_WHITE);
   int ix = bx + 3, iy = by + 3, iw = bw - 6, ih = bh - 6;
-  int fillEnd = ix + iw * pct / 100;
+  int shown = pct;
+  int fillEnd = ix + iw * shown / 100;
   canvas.fillRect(ix, iy, fillEnd - ix, ih, ST77XX_WHITE);
+
+  // While charging, a soft, angled gray band sweeps left to right through the white fill.
+  if (charging() && fillEnd - ix > 2) {
+    const float band = 6, slant = 0.7f;   // slant: px of horizontal shift per row
+    float t = (millis() % 1400) / 1400.0f;
+    float span = fillEnd - ix + 2 * band + slant * ih;
+    float c = ix - band - slant * ih + t * span;   // travels fully past both ends
+    for (int y = iy; y < iy + ih; y++)
+      for (int x = ix; x < fillEnd; x++) {
+        float d = fabsf(x + 0.5f - (c + slant * (iy + ih - 1 - y))) / band;   // leans right going up
+        if (d >= 1) continue;
+        uint8_t v = 255 - (uint8_t)(110 * (1 - d * d));
+        canvas.drawPixel(x, y, rgb(v, v, v));
+      }
+  }
 
   if (plugged) {
     // big macOS-style bolt centered in the battery body, inverted against the fill so it
