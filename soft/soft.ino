@@ -66,6 +66,7 @@ struct Settings {
   float speed = 1.0f;     // 0 = paused
   float zoom = 1.0f;      // >1 = bigger blobs
   int brightness = 255;   // backlight 0..255
+  bool screenOn = true;   // off = backlight off + panel asleep; Wi-Fi stays up (not persisted)
 } cfg;
 
 // ---- animation state
@@ -97,20 +98,76 @@ void beginGauge() {
   }
 }
 
-// Plugged in = USB host connected, or the gauge sees the battery charging
-// (covers wall chargers, which don't enumerate over USB).
-void readBattery() {
-  if (gauge == GAUGE_MAX) {
-    batVolt = maxlipo.cellVoltage();
-    batPct = maxlipo.cellPercent();
-    batRate = maxlipo.chargeRate();
-  } else if (gauge == GAUGE_LC) {
-    batVolt = lc.cellVoltage();
-    batPct = lc.cellPercent();
+// ---- "is USB power present?"
+// The Feather has no VBUS sense, and a wall charger is invisible over USB, so this is
+// a best guess from three signals, strongest first:
+//  1. An active USB host (tud_mounted && !tud_suspended; mounted alone stays true
+//     after the cable is pulled, but the bus suspends). Losing the host = unplugged.
+//  2. Voltage steps: plugging in lifts the cell voltage (charge current, and the load
+//     moves off the battery); unplugging drops it (the load lands on the battery).
+//  3. Charge trend over ~3 minutes: rising = plugged in, falling = not. Catches a board
+//     that boots on a charger, and missed steps. Can't see a full battery on a charger.
+// The gauge's own charge-rate register lags and showed the wrong sign, so it's unused.
+#define V_SAMPLES 12          // 4 Hz -> 3 s of voltage history
+#define V_STEP 0.030f         // 30 mV jump counts as plug/unplug
+#define SOC_SAMPLES 13        // every 15 s -> 3 min of charge history
+#define SOC_STEP 0.3f         // % change over that window
+float vHist[V_SAMPLES], socHist[SOC_SAMPLES];
+int vCount = 0, socCount = 0;
+uint32_t lastV = 0, lastSoc = 0;
+bool powerGuess = false, hadHost = false;
+const char *powerWhy = "boot";
+
+void pushHist(float *h, int n, int &count, float v) {
+  for (int i = n - 1; i > 0; i--) h[i] = h[i - 1];   // h[0] is newest
+  h[0] = v;
+  if (count < n) count++;
+}
+
+// Called every 250 ms.
+void readBattery(uint32_t now) {
+  if (gauge == GAUGE_MAX) batVolt = maxlipo.cellVoltage();
+  else if (gauge == GAUGE_LC) batVolt = lc.cellVoltage();
+  if (now - lastBat >= 2000 || lastBat == 0) {
+    lastBat = now;
+    if (gauge == GAUGE_MAX) { batPct = maxlipo.cellPercent(); batRate = maxlipo.chargeRate(); }
+    else if (gauge == GAUGE_LC) batPct = lc.cellPercent();
   }
-  bool present = gauge != GAUGE_NONE && batVolt > 2.5f && !isnan(batPct);
-  if (!present) batPct = -1;
-  plugged = present && (tud_mounted() || batRate > 0.5f);
+  bool present = gauge != GAUGE_NONE && batVolt > 2.5f && !isnan(batPct) && batPct >= 0;
+  if (!present) { plugged = false; return; }
+
+  bool host = tud_mounted() && !tud_suspended();
+  if (host) { powerGuess = true; powerWhy = "usb host"; }
+  else if (hadHost) { powerGuess = false; powerWhy = "host gone"; vCount = socCount = 0; }
+  hadHost = host;
+
+  // 2. voltage steps: newest 0.5 s vs 1.5-3 s ago
+  pushHist(vHist, V_SAMPLES, vCount, batVolt);
+  if (!host && vCount == V_SAMPLES) {
+    float recent = (vHist[0] + vHist[1]) / 2, old = 0;
+    for (int i = 6; i < V_SAMPLES; i++) old += vHist[i];
+    old /= V_SAMPLES - 6;
+    float d = recent - old;
+    if (d > V_STEP || d < -V_STEP) {
+      powerGuess = d > 0;
+      powerWhy = d > 0 ? "voltage up" : "voltage down";
+      vCount = 0;   // start fresh so the same step isn't counted twice
+      socCount = 0;
+    }
+  }
+
+  // 3. charge trend over ~3 minutes
+  if (now - lastSoc >= 15000 || lastSoc == 0) {
+    lastSoc = now;
+    pushHist(socHist, SOC_SAMPLES, socCount, batPct);
+    if (!host && socCount == SOC_SAMPLES) {
+      float ds = socHist[0] - socHist[SOC_SAMPLES - 1];
+      if (ds >= SOC_STEP && !powerGuess) { powerGuess = true; powerWhy = "charge rising"; }
+      if (ds <= -SOC_STEP && powerGuess) { powerGuess = false; powerWhy = "charge falling"; }
+    }
+  }
+
+  plugged = powerGuess;
 }
 
 static bool inTri(float px, float py, float ax, float ay, float bx, float by, float cx, float cy) {
@@ -122,10 +179,9 @@ static bool inTri(float px, float py, float ax, float ay, float bx, float by, fl
 }
 
 // Badge centered on screen: battery icon with a bolt, charge % below it
-// The gauge's charge rate lags by minutes, so USB power below full counts as charging;
-// the rate still catches wall chargers (which don't show up as a USB host).
+// Charging = plugged in and not yet full.
 bool charging() {
-  return plugged && batPct < 99 && (tud_mounted() || batRate > 0.5f);
+  return plugged && batPct < 99;
 }
 
 void drawBattery() {
@@ -287,8 +343,8 @@ void handleSerial() {
     if (c != '\n' && c != '\r') { if (line.length() < 32) line += c; continue; }
     line.trim();
     if (line == "bat") {
-      Serial.printf("bat gauge %d pct %.1f volt %.3f rate %.2f usb %d plugged %d\n",
-                    gauge, batPct, batVolt, batRate, (int)tud_mounted(), (int)plugged);
+      Serial.printf("bat gauge %d pct %.1f volt %.3f usb %d suspended %d plugged %d why %s\n",
+                    gauge, batPct, batVolt, (int)tud_mounted(), (int)tud_suspended(), (int)plugged, powerWhy);
     } else if (line == "id") {
       Serial.printf("id %d-%d mac %s\n", SERIES, boardId, macString().c_str());
     } else if (line.startsWith("id ")) {
@@ -324,6 +380,10 @@ void sendState() {
   s += ",\"speed\":" + String(cfg.speed, 2);
   s += ",\"zoom\":" + String(cfg.zoom, 2);
   s += ",\"brightness\":" + String(cfg.brightness);
+  s += ",\"on\":" + String(cfg.screenOn ? "true" : "false");
+  s += ",\"battery\":" + (batPct >= 0 ? String(constrain((int)roundf(batPct), 0, 100)) : String("null"));
+  s += ",\"plugged\":" + String(plugged ? "true" : "false");
+  s += ",\"charging\":" + String(charging() ? "true" : "false");
   s += ",\"palettes\":[";
   for (int i = 0; i < NPAL; i++) {
     if (i) s += ",";
@@ -350,7 +410,11 @@ void handleSet() {
   if (server.hasArg("zoom")) cfg.zoom = constrain(server.arg("zoom").toFloat(), 0.4f, 3.0f);
   if (server.hasArg("brightness")) {
     cfg.brightness = constrain(server.arg("brightness").toInt(), 0, 255);
-    analogWrite(TFT_BACKLITE, cfg.brightness);
+    if (cfg.screenOn) analogWrite(TFT_BACKLITE, cfg.brightness);
+  }
+  if (server.hasArg("on")) {
+    String v = server.arg("on");
+    setScreen(v == "1" || v == "true");
   }
   markDirty();
   sendState();
@@ -402,7 +466,7 @@ void setup() {
   delay(10);
 
   beginGauge();
-  readBattery();
+  readBattery(millis());
 
   tft.init(135, 240);
   tft.setSPISpeed(40000000);
@@ -432,6 +496,20 @@ void setup() {
   Serial.printf("AP \"%s\" up at %s\n", apName.c_str(), WiFi.softAPIP().toString().c_str());
 }
 
+// Screen off: backlight off and the ST7789 in sleep mode. Rendering stops too, so the
+// board only keeps Wi-Fi and the control page running.
+void setScreen(bool on) {
+  if (on == cfg.screenOn) return;
+  cfg.screenOn = on;
+  if (on) {
+    tft.enableSleep(false);
+    analogWrite(TFT_BACKLITE, cfg.brightness);
+  } else {
+    analogWrite(TFT_BACKLITE, 0);
+    tft.enableSleep(true);
+  }
+}
+
 void loop() {
   uint32_t t0 = millis();
 
@@ -440,6 +518,7 @@ void loop() {
   handleSerial();
 
   if (dirty && t0 - dirtyAt > 2000) { saveSettings(); dirty = false; }
+  if (!cfg.screenOn) { delay(10); return; }
 
   int mix = FADE_MS ? min<uint32_t>(256, (t0 - fadeStart) * 256 / FADE_MS) : 256;
   buildLut(palettes[fromPal], palettes[toPal], mix);
@@ -448,8 +527,8 @@ void loop() {
   phase = fmodf(phase + 2 * cfg.speed * (t0 - lastFrame) / 33.0f, 512.0f);
   lastFrame = t0;
   drawPlasma();
-  if (t0 - lastBat > 2000) { readBattery(); lastBat = t0; }
-  if (plugged) drawBattery();   // plugged in (USB host or actively charging)
+  if (t0 - lastV >= 250) { readBattery(t0); lastV = t0; }
+  if (plugged) drawBattery();   // USB power present (best guess; see readBattery)
   tft.drawRGBBitmap(0, 0, canvas.getBuffer(), W, H);
 
   uint32_t dt = millis() - t0;

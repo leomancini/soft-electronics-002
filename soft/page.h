@@ -47,9 +47,18 @@ body{margin:0 auto;font:18px/1.3 -apple-system,system-ui,sans-serif;background:#
 .sw.on{background:#262626}
 .sw.on .knob{left:calc(100% - var(--k) - var(--p));background:#e6e6e6;color:#000}
 .dim{opacity:.35}
+/* battery readout above the previews */
+/* header: board name top left, battery top right */
+.top{display:flex;justify-content:space-between;align-items:center;gap:12px;margin:0 0 36px;
+  min-height:20px;font-size:17px;color:#5c5c5c}
+#bat{display:flex;align-items:center;gap:10px}
+#bat[hidden]{display:flex;visibility:hidden}
+#batcv{display:block;image-rendering:pixelated}   /* sized in JS to whole device pixels */
+.sl.off{pointer-events:none}   /* disabled while the screen is off */
 #err{display:none;color:#777;text-align:center;margin-top:24px;font-size:17px}
 </style>
 </head><body>
+<div class="top pad"><span id="name"></span><div id="bat" hidden><canvas id="batcv" width="1" height="18"></canvas></div></div>
 <div class="strip" id="pals"></div>
 <div class="pad" id="controls"></div>
 <div id="err">Can't reach the board. Are you still on the Soft Wi-Fi?</div>
@@ -114,13 +123,16 @@ function frame(now) {
     for (let x = 0; x < W; x++, o++)
       idx[o] = (((col[x] + row[y] + diag[x + y]) >> 2) + t) & 255;
 
-  const filter = `brightness(${S.brightness / 255})`;
+  // The backlight looks far brighter at low PWM than a linear scale suggests, so the
+  // preview follows a perceptual (gamma) curve: PWM 5 -> ~17%, half -> ~73%.
+  const filter = `brightness(${Math.pow(S.brightness / 255, 0.45).toFixed(3)})`;
   views.forEach((v, i) => {
     const L = v.lut, px = v.px;   // each preview always shows its own palette (no crossfade)
     for (let o = 0; o < idx.length; o++) px[o] = L[idx[o]];
     v.ctx.putImageData(v.img, 0, 0);
     if (v.canvas.style.filter !== filter) v.canvas.style.filter = filter;
   });
+  drawBatteryBadge(now);
 }
 requestAnimationFrame(frame);
 
@@ -168,13 +180,14 @@ const set = (k, v) => {
   touched[k] = now;
   if (k === 'palette') localGoTo(v, performance.now());
   render();
-  return call(`/api/set?${k}=${encodeURIComponent(v)}`);
+  return call(`/api/set?${k}=${encodeURIComponent(typeof v === 'boolean' ? (v ? 1 : 0) : v)}`);
 };
 
 // ---------------------------------------------------------------- UI
 const ICON = {
   speed: '<path d="M5 6l6 6-6 6M12 6l6 6-6 6"/>',
   zoom: '<circle cx="9" cy="14.5" r="4.5"/><circle cx="16.5" cy="7.5" r="2.5"/>',
+  on: '<path d="M12 3v8"/><path d="M6.3 6.8a8 8 0 1 0 11.4 0"/>',
   brightness: '<circle cx="12" cy="12" r="3.5"/><path d="M12 3v2M12 19v2M3 12h2M19 12h2M5.6 5.6L7 7M17 17l1.4 1.4M5.6 18.4L7 17M17 7l1.4-1.4"/>',
 };
 const svg = k => `<svg viewBox="0 0 24 24" width="22" height="22" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round">${ICON[k]}</svg>`;
@@ -287,7 +300,13 @@ function build() {
 
   row(field('Speed', makeSlider('speed')));
   row(field('Blob size', makeSlider('zoom')));
-  row(field('Brightness', makeSlider('brightness')));
+  swEl = document.createElement('div');
+  swEl.className = 'sw';
+  swEl.setAttribute('role', 'switch');
+  swEl.setAttribute('aria-label', 'Screen');
+  swEl.innerHTML = `<div class="knob">${svg('on')}</div>`;
+  swEl.onclick = () => set('on', !S.on);
+  row(field('Screen', swEl, true), field('Brightness', makeSlider('brightness')));
 }
 
 // Palette strip: whatever is swiped into the middle becomes the palette.
@@ -317,7 +336,132 @@ function onStripScroll() {
   }, 160);
 }
 
+// Battery readout: a pixel-for-pixel copy of the board's drawBattery() (same ring,
+// flush concentric fill, clipped bolt, shimmer and 5x7 font at size 2), laid out side
+// by side instead of stacked. Drawn every frame so the shimmer animates.
+const FONT = {
+  '0': [0x3e, 0x51, 0x49, 0x45, 0x3e], '1': [0x00, 0x42, 0x7f, 0x40, 0x00],
+  '2': [0x72, 0x49, 0x49, 0x49, 0x46], '3': [0x21, 0x41, 0x49, 0x4d, 0x33],
+  '4': [0x18, 0x14, 0x12, 0x7f, 0x10], '5': [0x27, 0x45, 0x45, 0x45, 0x39],
+  '6': [0x3c, 0x4a, 0x49, 0x49, 0x31], '7': [0x41, 0x21, 0x11, 0x09, 0x07],
+  '8': [0x36, 0x49, 0x49, 0x49, 0x36], '9': [0x46, 0x49, 0x49, 0x29, 0x1e],
+  '%': [0x23, 0x13, 0x08, 0x64, 0x62],
+};
+const BW = 34, BH = 18, NUB = 4, TGAP = 8;
+// >>> 0: to565 returns a signed int, but the Uint32Array pixels read back unsigned
+const WHITE = to565(255, 255, 255) >>> 0, BLACK = to565(0, 0, 0) >>> 0;
+const B = {cv: null, ctx: null, img: null, px: null, w: 0};
+
+function bSize(w) {
+  if (!B.cv) { B.cv = $('batcv'); B.ctx = B.cv.getContext('2d'); }
+  if (w !== B.w) {
+    B.w = w; B.cv.width = w; B.cv.height = BH;
+    B.img = B.ctx.createImageData(w, BH);
+    B.px = new Uint32Array(B.img.data.buffer);
+  }
+  B.px.fill(BLACK);
+}
+const bPix = (x, y, c) => { if (x >= 0 && y >= 0 && x < B.w && y < BH) B.px[y * B.w + x] = c; };
+const bV = (x, y, h, c) => { for (let i = 0; i < h; i++) bPix(x, y + i, c); };
+const bRect = (x, y, w, h, c) => { for (let i = 0; i < w; i++) bV(x + i, y, h, c); };
+// Adafruit_GFX::fillCircleHelper / fillRoundRect, line for line
+function bCircleHelper(x0, y0, r, corners, delta, c) {
+  let f = 1 - r, ddx = 1, ddy = -2 * r, x = 0, y = r, px = x, py = y;
+  delta++;
+  while (x < y) {
+    if (f >= 0) { y--; ddy += 2; f += ddy; }
+    x++; ddx += 2; f += ddx;
+    if (x < y + 1) {
+      if (corners & 1) bV(x0 + x, y0 - y, 2 * y + delta, c);
+      if (corners & 2) bV(x0 - x, y0 - y, 2 * y + delta, c);
+    }
+    if (y !== py) {
+      if (corners & 1) bV(x0 + py, y0 - px, 2 * px + delta, c);
+      if (corners & 2) bV(x0 - py, y0 - px, 2 * px + delta, c);
+      py = y;
+    }
+    px = x;
+  }
+}
+function bRoundRect(x, y, w, h, r, c) {
+  const m = Math.trunc(Math.min(w, h) / 2);
+  if (r > m) r = m;
+  bRect(x + r, y, w - 2 * r, h, c);
+  bCircleHelper(x + w - r - 1, y + r, r, 1, h - 2 * r - 1, c);
+  bCircleHelper(x + r, y + r, r, 2, h - 2 * r - 1, c);
+}
+function inTri(px, py, ax, ay, bx, by, cx, cy) {
+  const d1 = (px - bx) * (ay - by) - (ax - bx) * (py - by);
+  const d2 = (px - cx) * (by - cy) - (bx - cx) * (py - cy);
+  const d3 = (px - ax) * (cy - ay) - (cx - ax) * (py - ay);
+  return !((d1 < 0 || d2 < 0 || d3 < 0) && (d1 > 0 || d2 > 0 || d3 > 0));
+}
+
+function drawBatteryBadge(now) {
+  const el = $('bat');
+  if (!S || S.battery == null) { el.hidden = true; return; }
+  el.hidden = false;
+  el.setAttribute('aria-label', `Battery ${S.battery}%${S.charging ? ', charging' : S.plugged ? ', plugged in' : ''}`);
+
+  const pct = Math.max(0, Math.min(100, S.battery)), txt = pct + '%';
+  const tw = txt.length * 12 - 2;
+  bSize(BW + NUB + 1 + TGAP + tw);
+
+  // ring + nub (same calls as the firmware)
+  const bx = 0, by = 0;
+  bRoundRect(bx, by, BW, BH, 5, WHITE);
+  bRoundRect(bx + 2, by + 2, BW - 4, BH - 4, 3, BLACK);
+  bRoundRect(bx + BW + 1, by + 5, 3, BH - 10, 1, WHITE);
+  const ix = bx + 2, iy = by + 2, iw = BW - 4, ih = BH - 4;
+  const fillEnd = ix + Math.trunc(iw * pct / 100);
+
+  const shimmer = S.charging && fillEnd - ix > 2, band = 14, slant = 0.7;
+  let c = 0;
+  if (shimmer) {
+    const t = (now % 1400) / 1400, span = fillEnd - ix + 2 * band + slant * ih;
+    c = ix - band - slant * ih + t * span;
+  }
+  const bcx = ix + iw / 2, bcy = iy + ih / 2, k = ih / 7;
+
+  for (let y = iy; y < iy + ih; y++)
+    for (let x = ix; x < ix + iw; x++) {
+      if (B.px[y * B.w + x] !== BLACK) continue;   // ring's rounded inner corners
+      const filled = x < fillEnd;
+      let col = filled ? WHITE : BLACK;
+      if (filled && shimmer) {
+        const d = Math.abs(x + 0.5 - (c + slant * (iy + ih - 1 - y))) / band;
+        if (d < 1) { const v = 255 - Math.trunc(140 * 0.5 * (1 + Math.cos(Math.PI * d))); col = to565(v, v, v) >>> 0; }
+      }
+      const px = x + 0.5 - bcx, py = y + 0.5 - bcy;
+      if (S.plugged && (inTri(px, py, 1.8 * k, -5.2 * k, -3.0 * k, 1.0 * k, 0.9 * k, 1.0 * k) ||
+                        inTri(px, py, -1.8 * k, 5.2 * k, 3.0 * k, -1.0 * k, -0.9 * k, -1.0 * k)))
+        col = filled ? BLACK : WHITE;
+      B.px[y * B.w + x] = col;
+    }
+
+  // percent in the 5x7 GFX font at size 2, vertically centered on the battery
+  let tx = BW + NUB + 1 + TGAP;
+  const ty = Math.trunc((BH - 14) / 2);
+  for (const ch of txt) {
+    const g = FONT[ch];
+    for (let i = 0; i < 5; i++)
+      for (let j = 0, line = g[i]; j < 8; j++, line >>= 1)
+        if (line & 1) bRect(tx + i * 2, ty + j * 2, 2, 2, WHITE);
+    tx += 12;
+  }
+  B.ctx.putImageData(B.img, 0, 0);
+
+  // Each badge pixel = a whole number of device pixels (2 on iPhone/retina), so it
+  // stays crisp; about 12-18 CSS px tall.
+  const n = Math.max(1, Math.round(14 * devicePixelRatio / 18));
+  const h = BH * n / devicePixelRatio + 'px', w = B.w * n / devicePixelRatio + 'px';
+  if (B.cv.style.height !== h) { B.cv.style.height = h; B.cv.style.width = w; }
+  else if (B.cv.style.width !== w) B.cv.style.width = w;
+}
+
+let swEl;
 function render() {
+  if (S.id) $('name').textContent = `Soft Series ${S.id}`;
   if (!$('pals').children.length) build();
   if (!userScroll) {
     highlight(S.palette);
@@ -329,6 +473,12 @@ function render() {
       centered = S.palette;
     }
   }
+  swEl.classList.toggle('on', !!S.on);
+  swEl.setAttribute('aria-checked', !!S.on);
+  SLIDERS.brightness.el.classList.toggle('dim', !S.on);
+  SLIDERS.brightness.el.classList.toggle('off', !S.on);
+  SLIDERS.brightness.el.setAttribute('aria-disabled', !S.on);
+  $('pals').classList.toggle('dim', !S.on);   // previews dim while the screen is off
   for (const k in SLIDERS) paint(k);
 }
 
