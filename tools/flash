@@ -1,9 +1,11 @@
 #!/usr/bin/env python3
 """Flash Soft Series 2 boards (Adafruit Feather ESP32-S3 TFT) and give each one an ID.
 
-Each board's Wi-Fi network is "Soft Series 2-<ID>". IDs are stored on the board
-(NVS) and in tools/boards.json, a local registry keyed by MAC address. It's
-gitignored so MACs stay out of the public repo.
+Each board's Wi-Fi network is "Soft Series 2-<ID>". IDs are random 3-digit numbers
+that never repeat. Each ID is stored on the board (NVS) and in two lists:
+  tools/ids.txt     every ID ever handed out (committed, so IDs aren't reused)
+  tools/boards.json MAC -> ID, so a reflashed board keeps its ID (gitignored, so
+                    MACs stay out of the public repo)
 
   tools/flash               build once, flash every connected board. Known boards
                             keep their ID; new ones get a random unused 3-digit ID.
@@ -32,6 +34,7 @@ ROOT = Path(__file__).resolve().parent.parent
 SKETCH = ROOT / "soft"
 BUILD = ROOT / "build" / "soft"
 REGISTRY = Path(__file__).resolve().parent / "boards.json"
+IDS = Path(__file__).resolve().parent / "ids.txt"
 FQBN = "esp32:esp32:adafruit_feather_esp32s3_tft"
 SERIES = 2
 ADAFRUIT_VID = 0x239A
@@ -50,8 +53,29 @@ def save_registry(reg):
     REGISTRY.write_text(json.dumps(reg, indent=2, sort_keys=True) + "\n")
 
 
+def load_ids():
+    """IDs ever issued: one per line, "<id>  <date>"; '#' starts a comment."""
+    if not IDS.exists():
+        return set()
+    out = set()
+    for line in IDS.read_text().splitlines():
+        line = line.split("#", 1)[0].strip()
+        if line:
+            out.add(int(line.split()[0]))
+    return out
+
+
+def record_id(n):
+    if n in load_ids():
+        return
+    if not IDS.exists():
+        IDS.write_text("# Soft Series 2 board IDs ever issued by tools/flash. Never reuse one.\n")
+    with IDS.open("a") as f:
+        f.write(f"{n}  {datetime.date.today().isoformat()}\n")
+
+
 def new_id(reg, taken=()):
-    used = {b["id"] for b in reg.values()} | set(taken)
+    used = {b["id"] for b in reg.values()} | load_ids() | set(taken)
     free = [n for n in range(100, 1000) if n not in used]
     if not free:
         sys.exit("No free 3-digit IDs left")
@@ -179,6 +203,7 @@ def main():
         entry["id"] = want
         entry["last_flashed"] = today
         save_registry(reg)
+        record_id(want)
         print(f"  {device}: Soft Series {ident}  ({mac})")
 
     print("Done.")

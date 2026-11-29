@@ -1,0 +1,2 @@
+# Soft Series 2 board IDs ever issued by tools/flash. Never reuse one.
+431  2026-11-29
