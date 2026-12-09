@@ -1,40 +1,27 @@
-// Soft: soft, flowing visualizations for the Adafruit Feather ESP32-S3 TFT. Eight styles,
+// Soft: soft, flowing visualizations for the Adafruit Feather ESP32-S3 TFT. Sixteen styles,
 // all colored from one hue the user picks. Drawn into an off-screen canvas and pushed to
 // the display in one go (no flicker).
 //
-// The board runs its own Wi-Fi access point. Join it from a phone or Mac and a
-// control page opens (captive portal), or browse to http://soft.local
-// (http://192.168.4.1 also works). Settings persist across reboots.
+// Controlled over Bluetooth LE by the Soft iOS app (see beginBle() for the protocol).
+// Settings persist across reboots.
 
 #include <Adafruit_GFX.h>
 #include <Adafruit_ST7789.h>
 #include <SPI.h>
-#include <WiFi.h>
-#include <WebServer.h>
-#include <DNSServer.h>
-#include <ESPmDNS.h>
 #include <Preferences.h>
 #include <esp_mac.h>
 #include <Wire.h>
 #include <Adafruit_MAX1704X.h>
 #include <Adafruit_LC709203F.h>
 #include "tusb.h"
-#include "page.h"
+#include <BLE.h>
 
-// Wi-Fi credentials live in secrets.h (gitignored). Without it the AP is open.
-#if __has_include("secrets.h")
-#include "secrets.h"
-#endif
-
-// Each board has an ID; its Wi-Fi network is "Soft Series <SERIES>-<ID>".
+// Each board has an ID; it advertises over Bluetooth as "Soft Series <SERIES>-<ID>".
 // The ID lives in NVS, so uploads keep it. tools/flash sets it over USB serial
 // ("id <n>"); until then one is derived from the MAC.
 #define SERIES 2
 int boardId = 0;
-String apName;
-#ifndef AP_PASS
-#define AP_PASS ""
-#endif
+String deviceName;
 
 #define W 135
 #define H 240
@@ -42,8 +29,6 @@ String apName;
 
 Adafruit_ST7789 tft(TFT_CS, TFT_DC, TFT_RST);
 GFXcanvas16 canvas(W, H);
-WebServer server(80);
-DNSServer dns;
 Preferences prefs;
 
 struct RGB { uint8_t r, g, b; };
@@ -52,7 +37,7 @@ struct RGB { uint8_t r, g, b; };
 struct Stop { uint8_t pos; int16_t dh; uint8_t s, v; };
 struct Viz { const char *name; const Stop *stops; uint8_t n; };
 
-// Keep in sync with the JS copy in page.h (the stops are sent to the page in /api/state).
+// The app gets these stops over Bluetooth (the styles characteristic).
 const Stop S_PLASMA[]  = {{0,0,150,255}, {51,21,110,255}, {102,43,60,255}, {153,-21,140,255}, {204,-43,170,245}, {255,0,150,255}};
 const Stop S_SILK[]    = {{0,0,240,60}, {100,0,200,200}, {140,8,50,255}, {170,0,170,230}, {255,-10,240,60}};
 const Stop S_LAVA[]    = {{0,128,180,22}, {96,128,160,45}, {116,0,255,150}, {128,0,240,255}, {180,16,150,255}, {255,28,50,255}};
@@ -60,9 +45,18 @@ const Stop S_RIPPLES[] = {{0,0,255,40}, {90,0,240,150}, {170,12,170,240}, {230,2
 const Stop S_AURORA[]  = {{0,150,200,10}, {90,0,255,110}, {170,24,200,230}, {230,48,120,255}, {255,56,40,255}};
 const Stop S_TUNNEL[]  = {{0,0,255,20}, {64,0,220,220}, {110,10,60,255}, {150,128,160,200}, {200,128,230,70}, {255,0,255,20}};
 const Stop S_KALEIDO[] = {{0,0,230,250}, {60,40,140,255}, {110,85,230,190}, {160,85,255,40}, {210,-30,220,200}, {255,0,230,250}};
+const Stop S_BLOOM[]   = {{0,0,255,30}, {80,-12,230,160}, {160,10,130,250}, {220,30,40,255}, {255,0,255,30}};
+const Stop S_GROOVY[]  = {{0,0,230,250}, {58,0,230,250}, {64,40,170,255}, {122,40,170,255}, {128,-40,255,150}, {186,-40,255,150}, {192,20,90,255}, {255,20,90,255}};
+const Stop S_SWIRL[]   = {{0,0,255,40}, {40,0,240,230}, {80,20,120,255}, {120,0,240,230}, {160,0,255,40}, {200,-30,220,160}, {255,0,255,40}};
+const Stop S_WEAVE[]   = {{0,0,255,10}, {40,0,240,90}, {140,0,150,240}, {150,22,230,70}, {255,22,110,225}};
+const Stop S_CELLS[]   = {{0,0,250,20}, {120,10,230,110}, {200,24,140,230}, {255,40,30,255}};
+const Stop S_FOG[]     = {{0,0,180,40}, {110,10,110,150}, {200,24,50,235}, {255,30,15,255}};
+const Stop S_WOBBLE[]  = {{0,0,200,255}, {127,24,140,255}, {128,70,255,70}, {255,100,230,200}};
+const Stop S_DOTS[]    = {{0,0,220,18}, {100,-20,230,170}, {180,0,180,250}, {255,24,60,255}};
 
 #define N(a) (sizeof(a) / sizeof(a[0]))
-enum { V_PLASMA, V_SILK, V_LAVA, V_RIPPLES, V_AURORA, V_TUNNEL, V_KALEIDO, V_TOPO };
+enum { V_PLASMA, V_SILK, V_LAVA, V_RIPPLES, V_AURORA, V_TUNNEL, V_KALEIDO, V_TOPO,
+       V_BLOOM, V_GROOVY, V_SWIRL, V_WEAVE, V_CELLS, V_FOG, V_WOBBLE, V_DOTS };
 const Viz vizzes[] = {
   {"Plasma",  S_PLASMA,  N(S_PLASMA)},
   {"Silk",    S_SILK,    N(S_SILK)},
@@ -72,6 +66,14 @@ const Viz vizzes[] = {
   {"Tunnel",  S_TUNNEL,  N(S_TUNNEL)},
   {"Kaleido", S_KALEIDO, N(S_KALEIDO)},
   {"Topo",    nullptr,   0},           // terraces + contour lines, built in buildLut()
+  {"Bloom",   S_BLOOM,   N(S_BLOOM)},
+  {"Groovy",  S_GROOVY,  N(S_GROOVY)},
+  {"Swirl",   S_SWIRL,   N(S_SWIRL)},
+  {"Weave",   S_WEAVE,   N(S_WEAVE)},
+  {"Cells",   S_CELLS,   N(S_CELLS)},
+  {"Fog",     S_FOG,     N(S_FOG)},
+  {"Wobble",  S_WOBBLE,  N(S_WOBBLE)},
+  {"Dots",    S_DOTS,    N(S_DOTS)},
 };
 const int NVIZ = N(vizzes);
 
@@ -82,13 +84,15 @@ struct Settings {
   float speed = 1.0f;     // 0 = paused
   float zoom = 1.0f;      // >1 = bigger shapes
   int brightness = 255;   // backlight 0..255
-  bool screenOn = true;   // off = backlight off + panel asleep; Wi-Fi stays up (not persisted)
+  bool screenOn = true;   // off = backlight off + panel asleep; Bluetooth stays up (not persisted)
 } cfg;
 
 // ---- animation state
 #define PHASE_WRAP 4096.0f   // every time term repeats within this (t>>4 at most)
 float phase = 0;          // advances 2*speed per 33 ms
 uint32_t lastFrame = 0;
+uint32_t codeUntil = 0;   // show the pairing code (the board's ID) until this millis()
+bool codeWoke = false;    // the screen was off and only came on to show the code
 bool dirty = false;
 uint32_t dirtyAt = 0;
 
@@ -270,7 +274,7 @@ uint16_t rgb(uint8_t r, uint8_t g, uint8_t b) {
 
 uint16_t lut[256];
 
-// Integer HSV -> RGB (h wraps at 256). Mirrored exactly in page.h.
+// Integer HSV -> RGB (h wraps at 256). Mirrored exactly in app/Soft/SoftEngine.swift.
 RGB hsv(int h, int s, int v) {
   h &= 255;
   int region = h / 43, rem = (h - region * 43) * 6;
@@ -313,7 +317,7 @@ void buildLut(int v, int hue) {
 // ---- visualizations
 // Each one writes lut[] colors into the canvas. t = whole phase units (0..4095); kq = 256/zoom,
 // so coordinates scaled by kq>>8 grow features as zoom goes up. All integer math (plasma
-// aside) so the page's JS copy matches pixel for pixel.
+// aside) so the app's Swift copy (app/Soft/SoftEngine.swift) matches pixel for pixel.
 int colTerm[W], rowTerm[H], diagTerm[W + H];
 
 void drawPlasma(uint16_t *buf, int t) {
@@ -451,6 +455,182 @@ void drawTopo(uint16_t *buf, int t, int kq) {
   }
 }
 
+// Petals: rings flowing out from the center, bent by a slowly turning six-petal wave.
+void drawBloom(uint16_t *buf, int t, int kq) {
+  for (int y = 0; y < H; y++) {
+    bool down = y >= 120;
+    int ay = down ? y - 120 : 119 - y;
+    for (int x = 0; x < W; x++) {
+      bool right = x >= 67;
+      int ax = right ? x - 67 : 67 - x;
+      int a = tunAng[ay][ax], d = tunDist[ay][ax];
+      int ang = (right ? (down ? a : 256 - a) : (down ? 128 - a : 128 + a)) & 255;
+      int petal = isin(ang * 6 + (t >> 2));
+      int ring = isin(((d * kq) >> 6) - t * 2 + (petal >> 1));
+      int v = ((ring + (petal >> 1)) * 170) >> 8;
+      buf[y * W + x] = lut[v + 128];
+    }
+  }
+}
+
+// Groovy: 70s stripes, melting and wobbling, in hard color bands.
+void drawGroovy(uint16_t *buf, int t, int kq) {
+  for (int y = 0; y < H; y++) {
+    int sy = (y * kq) >> 8, wy = isin(sy * 2 + t) >> 1;
+    for (int x = 0; x < W; x++) {
+      int sx = (x * kq) >> 8;
+      int w = sy * 2 + (isin(sx * 2 + wy - t) >> 1) + (isin(sx + sy + (isin(sx * 3 - (t >> 1)) >> 2) + (t >> 1)) >> 1);
+      buf[y * W + x] = lut[(w - t * 2) & 255];
+    }
+  }
+}
+
+// Swirl: a three-arm spiral that twists as it turns.
+void drawSwirl(uint16_t *buf, int t, int kq) {
+  for (int y = 0; y < H; y++) {
+    bool down = y >= 120;
+    int ay = down ? y - 120 : 119 - y;
+    for (int x = 0; x < W; x++) {
+      bool right = x >= 67;
+      int ax = right ? x - 67 : 67 - x;
+      int a = tunAng[ay][ax], d = tunDist[ay][ax];
+      int ang = (right ? (down ? a : 256 - a) : (down ? 128 - a : 128 + a)) & 255;
+      int s = (d * kq) >> 8, twist = isin((s >> 1) - t) >> 2;
+      buf[y * W + x] = lut[(ang * 3 + s * 2 + twist - t * 3) & 255];
+    }
+  }
+}
+
+// Woven threads, over and under, swaying gently.
+const uint8_t threadProf[12] = {60, 140, 195, 230, 250, 255, 255, 250, 230, 195, 140, 60};
+void drawWeave(uint16_t *buf, int t, int kq) {
+  for (int y = 0; y < H; y++) {
+    int sy = (y * kq) >> 8;
+    for (int x = 0; x < W; x++) {
+      int sx = (x * kq) >> 8;
+      int yy = sy + (isin(sx * 2 + t) >> 4) + (t >> 3), xx = sx + (isin(sy * 2 - t + 64) >> 4);
+      int hy = yy & 15, vx = xx & 15;
+      bool inH = hy < 12, inV = vx < 12;
+      int idx = 8;
+      if (inH && inV) {
+        bool hTop = (((yy >> 4) + (xx >> 4)) & 1) == 0;
+        idx = hTop ? 40 + ((threadProf[hy] * 100) >> 8) : 150 + ((threadProf[vx] * 100) >> 8);
+      } else if (inH) idx = 40 + ((threadProf[hy] * 100) >> 8);
+      else if (inV) idx = 150 + ((threadProf[vx] * 100) >> 8);
+      buf[y * W + x] = lut[idx];
+    }
+  }
+}
+
+// Cells: a glowing web between points jittering on a grid.
+#define CELL 40
+#define CGX 12
+#define CGY 19
+int cellX[CGY * CGX], cellY[CGY * CGX];
+uint8_t cellOf[600];            // scaled coordinate -> grid cell (+1 for the border)
+uint8_t pairSqrt[1500];         // sqrt(n * 16) / 4 for point spacings, n = squared distance / 16
+uint16_t pairInv[64];           // 2048 / (2 * spacing + 1), spacing in 4 px steps -> 1/8 px
+void drawCells(uint16_t *buf, int t, int kq) {
+  for (int j = 0; j < CGY; j++)
+    for (int i = 0; i < CGX; i++) {
+      int h = (i * 73 + j * 151) & 255;
+      cellX[j * CGX + i] = (i - 1) * CELL + CELL / 2 + ((isin((t >> 2) + h) * 14) >> 7);
+      cellY[j * CGX + i] = (j - 1) * CELL + CELL / 2 + ((isin((t >> 2) * 2 + h * 3 + 64) * 14) >> 7);
+    }
+  // The nearest-two search runs once per 2x2 block; each pixel then measures its own
+  // distance to those two points.
+  static uint8_t pairA[W / 2 + 1], pairB[W / 2 + 1];
+  for (int y = 0; y < H; y++) {
+    int sy = (y * kq) >> 8;
+    if ((y & 1) == 0) {
+      int cj = cellOf[sy];
+      for (int x = 0; x < W; x += 2) {
+        int sx = (x * kq) >> 8, ci = cellOf[sx];
+        int d1 = 1 << 30, d2 = 1 << 30, n1 = 0, n2 = 0;
+        for (int r = 0; r < 3; r++) {   // own row first, then above and below
+          int n = (cj + (r == 0 ? 0 : r == 1 ? -1 : 1)) * CGX + ci - 1;
+          for (int e = n + 3; n < e; n++) {
+            int dx = sx - cellX[n], dy = sy - cellY[n], d = dx * dx + dy * dy;
+            if (d < d1) { d2 = d1; n2 = n1; d1 = d; n1 = n; }
+            else if (d < d2) { d2 = d; n2 = n; }
+          }
+        }
+        pairA[x >> 1] = n1; pairB[x >> 1] = n2;
+      }
+    }
+    for (int x = 0; x < W; x++) {
+      int sx = (x * kq) >> 8, a = pairA[x >> 1], b = pairB[x >> 1];
+      int ax = sx - cellX[a], ay = sy - cellY[a], bx = sx - cellX[b], by = sy - cellY[b];
+      int da = ax * ax + ay * ay, db = bx * bx + by * by;
+      int d1 = da < db ? da : db, d2 = da < db ? db : da;
+      // distance to the edge between them, (d2 - d1) / (2 * spacing), in 1/8 px
+      int px = cellX[a] - cellX[b], py = cellY[a] - cellY[b];
+      int edge = ((d2 - d1) * pairInv[pairSqrt[(px * px + py * py) >> 4]]) >> 8;
+      int in = 20 + (d1 >> 3), web = 255 - edge * 3;
+      if (in > 130) in = 130;
+      buf[y * W + x] = lut[web > in ? web : in];
+    }
+  }
+}
+
+// Fog: two layers of smooth noise drifting past each other.
+uint8_t noiseT[256], smooth32[32];
+int fogCol[17];
+// One row of value noise on a 16x16 lattice with cells 1 << sh wide: blended down the
+// lattice columns once for the row, then across for each pixel.
+void fogRow(int *out, int y, int x0, int kq, int sh) {
+  int m = (1 << sh) - 1, cy = (y >> sh) & 15, fy = smooth32[((y & m) << 5) >> sh];
+  const uint8_t *r0 = noiseT + cy * 16, *r1 = noiseT + ((cy + 1) & 15) * 16;
+  for (int c = 0; c < 16; c++) fogCol[c] = r0[c] + (((r1[c] - r0[c]) * fy) >> 8);
+  fogCol[16] = fogCol[0];
+  for (int x = 0; x < W; x++) {
+    int sx = ((x * kq) >> 8) + x0, cx = (sx >> sh) & 15, fx = smooth32[((sx & m) << 5) >> sh];
+    out[x] = fogCol[cx] + (((fogCol[cx + 1] - fogCol[cx]) * fx) >> 8);
+  }
+}
+int fogA[W], fogB[W];
+void drawFog(uint16_t *buf, int t, int kq) {
+  for (int y = 0; y < H; y++) {
+    int sy = (y * kq) >> 8;
+    fogRow(fogA, sy + (t >> 2), t >> 2, kq, 6);
+    fogRow(fogB, sy + (t >> 3) + 100, -(t >> 1), kq, 5);
+    for (int x = 0; x < W; x++) buf[y * W + x] = lut[(fogA[x] * 2 + fogB[x]) / 3];
+  }
+}
+
+// Wobble: an op-art checkerboard, bulging and sliding, each square lit at one corner.
+void drawWobble(uint16_t *buf, int t, int kq) {
+  for (int y = 0; y < H; y++) {
+    int sy = (y * kq) >> 8;
+    for (int x = 0; x < W; x++) {
+      int sx = (x * kq) >> 8;
+      int u = sx + (isin(sy * 2 + t) >> 3) + (isin(sx + sy - (t >> 1)) >> 4) + (t >> 2);
+      int v = sy + (isin(sx * 3 - t) >> 3) + (isin(sy - sx + (t >> 1)) >> 4) - (t >> 3);
+      int c = ((u >> 5) ^ (v >> 5)) & 1, shade = ((u & 31) + (v & 31)) * 2;
+      buf[y * W + x] = lut[c ? 128 + shade : 127 - shade];
+    }
+  }
+}
+
+// Halftone: a hex grid of dots, each sized by a slow plasma under it.
+#define DOT 11
+void drawDots(uint16_t *buf, int t, int kq) {
+  const int S = DOT * 256, half = S / 2, rmax = (half * 15) / 16;
+  for (int y = 0; y < H; y++) {
+    int Y = y * kq, row = Y / S, ly = Y - row * S - half;
+    int shift = (row & 1) ? half : 0;
+    for (int x = 0; x < W; x++) {
+      int X = x * kq + shift, col = X / S, lx = X - col * S - half;
+      int f = 128 + (isin(col * 9 + t) + isin(row * 7 - t) + isin((col + row) * 5 + (t >> 1))) / 3;
+      int rr = (f * rmax) >> 8, d = lx * lx + ly * ly;
+      int cov = (((rr * rr - d) / (2 * rr + 1)) * 256) / kq + 128;   // soft 1 px edge
+      cov = cov < 0 ? 0 : cov > 255 ? 255 : cov;
+      int fg = 70 + ((f * 185) >> 8);
+      buf[y * W + x] = lut[12 + ((cov * (fg - 12)) >> 8)];
+    }
+  }
+}
+
 void initTables() {
   for (int i = 0; i < 256; i++) sinT[i] = (int8_t)(127 * sinf(i * 2 * PI / 256));
   for (int d = 0; d < H; d++) { int g = 255 - ((d * 3) >> 1); fallTab[d] = g > 0 ? (g * g) >> 8 : 0; }
@@ -460,6 +640,12 @@ void initTables() {
       tunDist[ay][ax] = (uint16_t)sqrt((double)(dx * dx + dy * dy));
       tunAng[ay][ax] = (uint8_t)(atan2((double)dy, (double)dx) * 128 / PI);
     }
+  uint32_t r = 12345;
+  for (int i = 0; i < 256; i++) { r = r * 1103515245u + 12345u; noiseT[i] = (r >> 16) & 255; }
+  for (int i = 0; i < 32; i++) smooth32[i] = (i * i * (96 - 2 * i) * 256) / 32768;
+  for (int i = 0; i < 600; i++) cellOf[i] = i / CELL + 1;
+  for (int i = 0; i < 1500; i++) pairSqrt[i] = (uint8_t)(sqrt((double)(i * 16)) / 4);
+  for (int i = 0; i < 64; i++) pairInv[i] = 2048 / (8 * i + 1);
 }
 
 void drawViz() {
@@ -473,7 +659,15 @@ void drawViz() {
     case V_AURORA:  drawAurora(buf, t, kq); break;
     case V_TUNNEL:  drawTunnel(buf, t, kq); break;
     case V_KALEIDO: drawKaleido(buf, t, kq); break;
-    default:        drawTopo(buf, t, kq); break;
+    case V_TOPO:    drawTopo(buf, t, kq); break;
+    case V_BLOOM:   drawBloom(buf, t, kq); break;
+    case V_GROOVY:  drawGroovy(buf, t, kq); break;
+    case V_SWIRL:   drawSwirl(buf, t, kq); break;
+    case V_WEAVE:   drawWeave(buf, t, kq); break;
+    case V_CELLS:   drawCells(buf, t, kq); break;
+    case V_FOG:     drawFog(buf, t, kq); break;
+    case V_WOBBLE:  drawWobble(buf, t, kq); break;
+    default:        drawDots(buf, t, kq); break;
   }
 }
 
@@ -555,77 +749,179 @@ void handleSerial() {
 
 void markDirty() { dirty = true; dirtyAt = millis(); }
 
-// ---- web
-void sendState() {
-  String s;
-  s.reserve(1600);
-  uint32_t now = millis();
-  s += "{\"id\":\"" + String(SERIES) + "-" + String(boardId) + "\"";
-  s += ",\"viz\":" + String(cfg.viz);
-  s += ",\"hue\":" + String(cfg.hue);
-  s += ",\"phase\":" + String(phase, 3);
-  s += ",\"speed\":" + String(cfg.speed, 2);
-  s += ",\"zoom\":" + String(cfg.zoom, 2);
-  s += ",\"brightness\":" + String(cfg.brightness);
-  s += ",\"on\":" + String(cfg.screenOn ? "true" : "false");
-  s += ",\"battery\":" + (batPct >= 0 ? String(constrain((int)roundf(batPct), 0, 100)) : String("null"));
-  s += ",\"plugged\":" + String(plugged ? "true" : "false");
-  s += ",\"charging\":" + String(charging() ? "true" : "false");
-  s += ",\"vizzes\":[";   // names + color stops [pos, hue offset, sat, val]
-  for (int i = 0; i < NVIZ; i++) {
-    if (i) s += ",";
-    s += "{\"name\":\"" + String(vizzes[i].name) + "\",\"stops\":[";
-    for (int j = 0; j < vizzes[i].n; j++) {
-      const Stop &p = vizzes[i].stops[j];
-      if (j) s += ",";
-      s += "[" + String(p.pos) + "," + String(p.dh) + "," + String(p.s) + "," + String(p.v) + "]";
-    }
-    s += "]}";
-  }
-  s += "]}";
-  server.sendHeader("Cache-Control", "no-store");
-  server.send(200, "application/json", s);
+// ---- pairing code
+// The app pairs with a board by its ID: the board shows it large on screen (at power-on,
+// when the D0/BOOT button is pressed, or when the app asks with "code=<seconds>"; the
+// app's pairing screen asks every board nearby) and the user types it into the app.
+// ms = 0 hides it. A board with its screen off lights up for the code, then goes dark again.
+void setScreen(bool on);
+void showCode(uint32_t ms) {
+  codeUntil = ms ? millis() + ms : 0;
+  if (ms && !cfg.screenOn) { codeWoke = true; setScreen(true); }
 }
 
-void handleSet() {
-  if (server.hasArg("viz")) cfg.viz = constrain(server.arg("viz").toInt(), 0, NVIZ - 1);
-  if (server.hasArg("hue")) cfg.hue = constrain(server.arg("hue").toInt(), 0, 255);
-  if (server.hasArg("speed")) cfg.speed = constrain(server.arg("speed").toFloat(), 0.0f, 4.0f);
-  if (server.hasArg("zoom")) cfg.zoom = constrain(server.arg("zoom").toFloat(), 0.4f, 3.0f);
-  if (server.hasArg("brightness")) {
-    cfg.brightness = constrain(server.arg("brightness").toInt(), 0, 255);
+// The code full screen: digits stacked top to bottom on black, in the battery badge's
+// pixel font at 6x (30x42 px each).
+void drawCode() {
+  String id = String(boardId);
+  const int sz = 6, dw = 5 * sz, dh = 7 * sz, gap = 24;
+  int n = id.length(), th = n * dh + (n - 1) * gap;
+  int x0 = (W - dw) / 2 + 1, y0 = (H - th) / 2 + 6;   // a little below center looks centered
+  canvas.fillScreen(ST77XX_BLACK);
+  canvas.setTextSize(sz);
+  canvas.setTextColor(ST77XX_WHITE);
+  for (int i = 0; i < n; i++) {
+    canvas.setCursor(x0, y0 + i * (dh + gap));
+    canvas.print(id[i]);
+  }
+}
+
+// D0/BOOT button (active low): shows the code for 15 s, or hides it if it's showing.
+#define CODE_BUTTON 0
+void checkButton(uint32_t now) {
+  static bool was = false;
+  static uint32_t changed = 0;
+  bool down = digitalRead(CODE_BUTTON) == LOW;
+  if (down == was || now - changed < 30) return;
+  was = down;
+  changed = now;
+  if (down) showCode(codeUntil > now ? 0 : 15000);
+}
+
+// ---- settings from the app
+// One setting from the app. Returns false for an unknown key.
+bool applySetting(const String &k, const String &v) {
+  if (k == "viz") cfg.viz = constrain(v.toInt(), 0, NVIZ - 1);
+  else if (k == "hue") cfg.hue = constrain(v.toInt(), 0, 255);
+  else if (k == "speed") cfg.speed = constrain(v.toFloat(), 0.0f, 4.0f);
+  else if (k == "zoom") cfg.zoom = constrain(v.toFloat(), 0.4f, 3.0f);
+  else if (k == "brightness") {
+    cfg.brightness = constrain(v.toInt(), 0, 255);
     if (cfg.screenOn) analogWrite(TFT_BACKLITE, cfg.brightness);
-  }
-  if (server.hasArg("on")) {
-    String v = server.arg("on");
-    setScreen(v == "1" || v == "true");
-  }
+  } else if (k == "on") { codeWoke = false; setScreen(v == "1" || v == "true"); }
+  else if (k == "code") { showCode(v.toInt() > 0 ? v.toInt() * 1000 : 0); return true; }   // not a setting
+  else return false;
   markDirty();
-  sendState();
-}
-
-#define HOSTNAME "soft"
-#define HOME_URL "http://" HOSTNAME ".local/"
-
-// Anything not addressed to soft.local or the raw IP is redirected to the nice URL.
-bool redirectToHome() {
-  String host = server.hostHeader();
-  if (host == HOSTNAME ".local" || host == WiFi.softAPIP().toString()) return false;
-  server.sendHeader("Location", HOME_URL, true);
-  server.send(302, "text/plain", "");
   return true;
 }
 
-void handlePage() {
-  if (redirectToHome()) return;
-  server.sendHeader("Cache-Control", "no-store");
-  server.send_P(200, "text/html", PAGE_HTML);
+// "hue=40&speed=1.5" -> applySetting for each pair
+void applyQuery(const String &q) {
+  int i = 0;
+  while (i < (int)q.length()) {
+    int amp = q.indexOf('&', i);
+    if (amp < 0) amp = q.length();
+    int eq = q.indexOf('=', i);
+    if (eq > i && eq < amp) applySetting(q.substring(i, eq), q.substring(eq + 1, amp));
+    i = amp + 1;
+  }
 }
 
-// Anything else (captive-portal probes, random URLs) goes to the control page.
-void handleNotFound() {
-  server.sendHeader("Location", HOME_URL, true);
-  server.send(302, "text/plain", "");
+// ---- Bluetooth LE
+// For the iOS app. One service with three characteristics:
+//   state  read/notify  compact JSON: {"id","v" viz,"h" hue,"p" phase,"s" speed,"z" zoom,
+//                       "b" brightness,"o" on,"bat" percent or null,"pl" plugged,"ch" charging,
+//                       "c" pairing code on screen}
+//                       Notified when anything but the phase changes (kept short to fit one
+//                       notification), and refreshed on every read so the phase is current.
+//   set    write        a query string, e.g. "hue=40&speed=1.5"; "code=3" shows the pairing
+//                       code (the ID) on screen for 3 s, "code=0" hides it
+//   styles read         binary: count, then per style: name length, name, stop count, and
+//                       4 bytes per stop (pos, hue offset mod 256, sat, val)
+#define BLE_SVC    "4c0e0001-dc08-4c94-8a4e-8eba7851b457"
+#define BLE_STATE  "4c0e0002-dc08-4c94-8a4e-8eba7851b457"
+#define BLE_SET    "4c0e0003-dc08-4c94-8a4e-8eba7851b457"
+#define BLE_STYLES "4c0e0004-dc08-4c94-8a4e-8eba7851b457"
+BLECharacteristic bleState, bleSet, bleStyles;
+portMUX_TYPE bleMux = portMUX_INITIALIZER_UNLOCKED;
+String blePending;          // writes land here (BLE task) and are applied in loop()
+bool bleUp = false;
+
+String bleStateJson(bool withPhase) {
+  String s = "{\"id\":\"" + String(SERIES) + "-" + String(boardId) + "\"";
+  s += ",\"v\":" + String(cfg.viz) + ",\"h\":" + String(cfg.hue);
+  if (withPhase) s += ",\"p\":" + String(phase, 1);
+  s += ",\"s\":" + String(cfg.speed, 2) + ",\"z\":" + String(cfg.zoom, 2);
+  s += ",\"b\":" + String(cfg.brightness) + ",\"o\":" + String(cfg.screenOn ? 1 : 0);
+  s += ",\"bat\":" + (batPct >= 0 ? String(constrain((int)roundf(batPct), 0, 100)) : String("null"));
+  s += ",\"pl\":" + String(plugged ? 1 : 0) + ",\"ch\":" + String(charging() ? 1 : 0);
+  s += ",\"c\":" + String(codeUntil ? 1 : 0) + "}";   // the pairing code is on screen
+  return s;
+}
+
+void beginBle() {
+  if (!BLE.begin(deviceName)) { Serial.println("BLE failed to start"); return; }
+  BLEServer srv = BLE.createServer();
+  srv.onDisconnect([](BLEServer, const BLEConnInfo &, uint8_t) { BLE.startAdvertising(); });
+  BLEService svc = srv.createService(BLEUUID(BLE_SVC));
+
+  bleState = svc.createCharacteristic(BLEUUID(BLE_STATE), BLEProperty::Read | BLEProperty::Notify, BLEPermission::ReadOpen);
+  bleState.onRead([](BLECharacteristic &c, const BLEConnInfo &) { c.setValue(bleStateJson(true)); });
+  bleState.setValue(bleStateJson(true));
+
+  bleSet = svc.createCharacteristic(BLEUUID(BLE_SET), BLEProperty::Write | BLEProperty::WriteNR, BLEPermission::WriteOpen);
+  bleSet.onWrite([](BLECharacteristic &c, const BLEConnInfo &) {
+    size_t n;
+    const uint8_t *d = c.getValue(&n);
+    String q;
+    q.concat((const char *)d, n);
+    portENTER_CRITICAL(&bleMux);
+    blePending += blePending.length() ? "&" + q : q;
+    portEXIT_CRITICAL(&bleMux);
+  });
+
+  uint8_t buf[512];
+  size_t len = 0;
+  buf[len++] = NVIZ;
+  for (int i = 0; i < NVIZ; i++) {
+    uint8_t nl = strlen(vizzes[i].name);
+    buf[len++] = nl;
+    memcpy(buf + len, vizzes[i].name, nl);
+    len += nl;
+    buf[len++] = vizzes[i].n;
+    for (int j = 0; j < vizzes[i].n; j++) {
+      const Stop &p = vizzes[i].stops[j];
+      buf[len++] = p.pos; buf[len++] = (uint8_t)(p.dh & 255); buf[len++] = p.s; buf[len++] = p.v;
+    }
+  }
+  bleStyles = svc.createCharacteristic(BLEUUID(BLE_STYLES), BLEProperty::Read, BLEPermission::ReadOpen);
+  bleStyles.setValue(buf, len);
+
+  srv.start();
+  BLEAdvertising adv = BLE.getAdvertising();
+  // 31 bytes per packet: the service UUID goes in the advertisement, the name in the scan response
+  BLEAdvertisementData ad, sr;
+  ad.setFlags(BLEAdvFlag::GeneralDisc | BLEAdvFlag::BrEdrNotSupported);
+  ad.addServiceUUID(BLEUUID(BLE_SVC));
+  sr.setName(deviceName);
+  adv.setAdvertisementData(ad);
+  adv.setScanResponseData(sr);
+  adv.setScanResponse(true);
+  BTStatus st = adv.start();
+  bleUp = (bool)st;
+  if (!bleUp) Serial.printf("BLE advertising failed: %s\n", st.toString());
+}
+
+// In loop(): apply queued writes, and notify subscribers when the state changes.
+void serviceBle(uint32_t now) {
+  if (!bleUp) return;
+  String q;
+  portENTER_CRITICAL(&bleMux);
+  q = blePending;
+  blePending = "";
+  portEXIT_CRITICAL(&bleMux);
+  if (q.length()) applyQuery(q);
+
+  static String last;
+  static uint32_t lastCheck = 0;
+  if (now - lastCheck < 100 && !q.length()) return;
+  lastCheck = now;
+  String s = bleStateJson(false);
+  if (s != last && bleState.getSubscribedCount() > 0) {
+    last = s;
+    bleState.setValue(s);
+    bleState.notify();
+  }
 }
 
 void setup() {
@@ -640,7 +936,7 @@ void setup() {
 
   loadSettings();
   loadBoardId();
-  apName = "Soft Series " + String(SERIES) + "-" + String(boardId);
+  deviceName = "Soft Series " + String(SERIES) + "-" + String(boardId);
 
   // TFT power + backlight
   pinMode(TFT_I2C_POWER, OUTPUT);
@@ -659,27 +955,16 @@ void setup() {
 
   initTables();
   lastFrame = millis();
+  pinMode(CODE_BUTTON, INPUT_PULLUP);
+  showCode(6000);   // a few seconds of the pairing code at power-on
 
-  // Access point + captive portal
-  WiFi.mode(WIFI_AP);
-  WiFi.softAPConfig(IPAddress(192, 168, 4, 1), IPAddress(192, 168, 4, 1), IPAddress(255, 255, 255, 0));
-  WiFi.softAP(apName.c_str(), strlen(AP_PASS) >= 8 ? AP_PASS : nullptr);
-  WiFi.setSleep(false);
-  dns.start(53, "*", WiFi.softAPIP());
-  MDNS.begin(HOSTNAME);
-  MDNS.addService("http", "tcp", 80);
+  beginBle();
 
-  server.on("/", handlePage);
-  server.on("/api/state", sendState);
-  server.on("/api/set", handleSet);
-  server.onNotFound(handleNotFound);
-  server.begin();
-
-  Serial.printf("AP \"%s\" up at %s\n", apName.c_str(), WiFi.softAPIP().toString().c_str());
+  Serial.printf("Bluetooth \"%s\" %s\n", deviceName.c_str(), bleUp ? "advertising" : "failed");
 }
 
 // Screen off: backlight off and the ST7789 in sleep mode. Rendering stops too, so the
-// board only keeps Wi-Fi and the control page running.
+// board only keeps Bluetooth running.
 void setScreen(bool on) {
   if (on == cfg.screenOn) return;
   cfg.screenOn = on;
@@ -695,9 +980,9 @@ void setScreen(bool on) {
 void loop() {
   uint32_t t0 = millis();
 
-  dns.processNextRequest();
-  server.handleClient();
   handleSerial();
+  serviceBle(t0);
+  checkButton(t0);
 
   if (dirty && t0 - dirtyAt > 2000) { saveSettings(); dirty = false; }
   if (!cfg.screenOn) { delay(10); return; }
@@ -708,9 +993,16 @@ void loop() {
   // time-based so the web preview can run the same clock
   phase = fmodf(phase + 2 * cfg.speed * (t0 - lastFrame) / 33.0f, PHASE_WRAP);
   lastFrame = t0;
-  drawViz();
   if (t0 - lastV >= 250) { readBattery(t0); lastV = t0; }
-  if (plugged) drawBattery();   // USB power present (best guess; see readBattery)
+  if (codeUntil && (int32_t)(codeUntil - t0) <= 0) {
+    codeUntil = 0;
+    if (codeWoke) { codeWoke = false; setScreen(false); return; }
+  }
+  if (codeUntil) drawCode();
+  else {
+    drawViz();
+    if (plugged) drawBattery();   // USB power present (best guess; see readBattery)
+  }
   tft.drawRGBBitmap(0, 0, canvas.getBuffer(), W, H);
 
   uint32_t dt = millis() - t0;

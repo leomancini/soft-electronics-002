@@ -4,3 +4,5 @@ build/
 *.elf
 soft/secrets.h
 tools/boards.json
+xcuserdata/
+*.xcworkspace/xcuserdata/

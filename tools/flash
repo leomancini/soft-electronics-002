@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Flash Soft Series 2 boards (Adafruit Feather ESP32-S3 TFT) and give each one an ID.
 
-Each board's Wi-Fi network is "Soft Series 2-<ID>". IDs are random 3-digit numbers
+Each board advertises over Bluetooth as "Soft Series 2-<ID>". IDs are random 3-digit numbers
 that never repeat. Each ID is stored on the board (NVS) and in two lists:
   tools/ids.txt     every ID ever handed out (committed, so IDs aren't reused)
   tools/boards.json MAC -> ID, so a reflashed board keeps its ID (gitignored, so
