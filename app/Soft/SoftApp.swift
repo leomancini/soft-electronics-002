@@ -249,7 +249,7 @@ struct Header: View {
                 Menu {
                     Button("Show Number", systemImage: "number") { ble.flashCode() }
                         .disabled(ble.codeShowing)
-                    Button("Forget This Soft", systemImage: "antenna.radiowaves.left.and.right.slash") { ble.forget() }
+                    Button("Disconnect", systemImage: "antenna.radiowaves.left.and.right.slash") { ble.forget() }
                 } label: {
                     HStack(spacing: 5) {   // plain text with a chevron: a dropdown, not a button
                         Text(ble.name)
