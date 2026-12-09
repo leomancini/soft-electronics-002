@@ -348,7 +348,7 @@ extension SoftBLE {
     ]
 
     /// Launch arguments pick what to show (for screenshots): -demoScreen pair|looking,
-    /// -demoViz <n>, -demoHue <n>, -demoMenu 1 (opens the board menu), -demoOff 1 (screen off).
+    /// -demoViz <n>, -demoHue <n>, -demoMenu 1 (opens the board menu), -demoOff 1 (screen off), -demoExpand 1 (controls sheet swiped up).
     func startDemo() {
         let d = UserDefaults.standard
         styles = Self.demoStyles
@@ -357,6 +357,7 @@ extension SoftBLE {
         hue = d.string(forKey: "demoHue").flatMap { Int($0) } ?? hue
         battery = 88
         on = d.string(forKey: "demoOff") != "1"
+        if d.string(forKey: "demoExpand") == "1" { ColorCalibration.shared.warmth = 0.6 }
         switch d.string(forKey: "demoScreen") {
         case "pair": pairedID = nil; nearby = ["2-431"]
         case "looking": pairedID = "2-431"

@@ -391,12 +391,17 @@ final class SoftRenderer {
     private var idx = [UInt8](repeating: 0, count: SoftEngine.W * SoftEngine.H)
     private var px = [UInt32](repeating: 0, count: SoftEngine.W * SoftEngine.H)
     private var lut: [UInt32] = []
-    private var lutKey: (Int, Int, [[Int]])?
+    private var lutKey: (Int, Int, [[Int]], Double, Double)?
 
-    func render(viz: Int, stops: [[Int]], hue: Int, phase: Double, zoom: Double) -> CGImage? {
-        if lutKey == nil || lutKey!.0 != viz || lutKey!.1 != hue || lutKey!.2 != stops {
+    /// `warmth` (0...1) undoes a warm phone display (Night Shift) and `saturation` (1 = as is)
+    /// scales colorfulness; 0 and 1 give the board's exact colors.
+    func render(viz: Int, stops: [[Int]], hue: Int, phase: Double, zoom: Double,
+                warmth: Double = 0, saturation: Double = 1) -> CGImage? {
+        if lutKey == nil || lutKey!.0 != viz || lutKey!.1 != hue || lutKey!.2 != stops
+            || lutKey!.3 != warmth || lutKey!.4 != saturation {
             lut = SoftEngine.buildLut(stops, hue: hue)
-            lutKey = (viz, hue, stops)
+            if warmth > 0 || saturation != 1 { lut = lut.map { SoftRenderer.cool($0, warmth, saturation) } }
+            lutKey = (viz, hue, stops, warmth, saturation)
         }
         idx.withUnsafeMutableBufferPointer { SoftEngine.draw(viz, $0.baseAddress!, t: Int(phase), zoom: zoom) }
         for i in 0..<idx.count { px[i] = lut[Int(idx[i])] }
@@ -406,5 +411,68 @@ final class SoftRenderer {
                        bytesPerRow: SoftEngine.W * 4, space: CGColorSpaceCreateDeviceRGB(),
                        bitmapInfo: CGBitmapInfo(rawValue: CGImageAlphaInfo.noneSkipLast.rawValue),
                        provider: provider, decode: nil, shouldInterpolate: true, intent: .defaultIntent)
+    }
+
+    /// Undo a warm display: Night Shift lowers the white point from 6500 K to as low as
+    /// ~2000 K (`w` 0...1), scaling each channel in linear light. Apply the inverse of that,
+    /// then restore the color's luminance. Colors a warm display can't show that bright are
+    /// dimmed (hue stays right), except near-whites, which are corrected less (brightness stays).
+    static func cool(_ c: UInt32, _ w: Double, _ sat: Double = 1) -> UInt32 {
+        let inv = inverseGains(w)
+        func lin(_ v: UInt32) -> Double { let x = Double(v) / 255; return x <= 0.04045 ? x / 12.92 : pow((x + 0.055) / 1.055, 2.4) }
+        func enc(_ x: Double) -> UInt32 {
+            let v = x <= 0.0031308 ? 12.92 * x : 1.055 * pow(x, 1 / 2.4) - 0.055
+            return UInt32(min(255, max(0, (v * 255).rounded())))
+        }
+        let r = lin(c & 0xFF), g = lin(c >> 8 & 0xFF), b = lin(c >> 16 & 0xFF)
+        let y0 = 0.2126 * r + 0.7152 * g + 0.0722 * b
+        var r1 = r * inv.0, g1 = g * inv.1, b1 = b * inv.2
+        let y1 = 0.2126 * r1 + 0.7152 * g1 + 0.0722 * b1
+        let k = y1 > 0 ? y0 / y1 : 1
+        r1 *= k; g1 *= k; b1 *= k
+        // saturation: push away from (or toward) the gray of the same luminance
+        r1 = y0 + sat * (r1 - y0); g1 = y0 + sat * (g1 - y0); b1 = y0 + sat * (b1 - y0)
+        // Past full scale, a warm screen can't show the color at its brightness. Two ways out:
+        // dim it (keeps the hue: a vivid blue stays blue) or blend toward the gray of the same
+        // luminance (keeps the brightness: white stays bright). Colored pixels take the first,
+        // near-whites the second.
+        for v in [r1, g1, b1] where v < 0 {
+            let s = y0 / (y0 - v)
+            r1 = y0 + s * (r1 - y0); g1 = y0 + s * (g1 - y0); b1 = y0 + s * (b1 - y0)
+        }
+        let peak = max(r1, g1, b1)
+        if peak > 1 {
+            let dim = (r1 / peak, g1 / peak, b1 / peak)
+            let s = (1 - y0) / (peak - y0)
+            let gray = (y0 + s * (r1 - y0), y0 + s * (g1 - y0), y0 + s * (b1 - y0))
+            // hue wins for anything with real color; only near-whites keep their brightness
+            let hi = max(r, g, b), sat = hi > 0 ? min(1, 4 * (hi - min(r, g, b)) / hi) : 0
+            r1 = sat * dim.0 + (1 - sat) * gray.0
+            g1 = sat * dim.1 + (1 - sat) * gray.1
+            b1 = sat * dim.2 + (1 - sat) * gray.2
+        }
+        return enc(r1) | enc(g1) << 8 | enc(b1) << 16 | 0xFF00_0000
+    }
+
+    /// Per-channel linear gains that undo a white point of 6500 K -> T (T from `w`).
+    private static var gainCache: (Double, (Double, Double, Double))?
+    static func inverseGains(_ w: Double) -> (Double, Double, Double) {
+        if let c = gainCache, c.0 == w { return c.1 }
+        func lin(_ v: Double) -> Double { let x = min(1, max(0, v / 255)); return x <= 0.04045 ? x / 12.92 : pow((x + 0.055) / 1.055, 2.4) }
+        // blackbody white in sRGB (Tanner Helland's fit), valid 1000-40000 K
+        func white(_ kelvin: Double) -> (Double, Double, Double) {
+            let t = kelvin / 100
+            let r = t <= 66 ? 255 : 329.698727446 * pow(t - 60, -0.1332047592)
+            let g = t <= 66 ? 99.4708025861 * log(t) - 161.1195681661 : 288.1221695283 * pow(t - 60, -0.0755148492)
+            let b = t >= 66 ? 255 : t <= 19 ? 0 : 138.5177312231 * log(t - 10) - 305.0447927307
+            return (lin(r), lin(g), lin(b))
+        }
+        let ref = white(6500), cur = white(6500 - w * 4500)   // 6500 K (off) to 2000 K
+        // Near the warm end almost no blue is left to undo; capping the boost keeps the tiny
+        // blue in dark colors from blowing up into noise.
+        func cap(_ v: Double) -> Double { min(40, v) }
+        let g = (cap(ref.0 / cur.0), cap(ref.1 / cur.1), cap(ref.2 / cur.2))
+        gainCache = (w, g)
+        return g
     }
 }

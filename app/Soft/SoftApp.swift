@@ -48,9 +48,26 @@ final class PhaseClock {
     }
 }
 
+/// Cools the app's previews (color temperature only, same brightness) to make up for a warm phone display (Night Shift, True Tone),
+/// so they match the board. iOS doesn't tell apps whether Night Shift is on, so it's a
+/// manual setting at the bottom of the controls sheet. Saved on the phone; the board is untouched.
+final class ColorCalibration: ObservableObject {
+    static let shared = ColorCalibration()
+    @Published var warmth: Double = UserDefaults.standard.double(forKey: "warmth") {
+        didSet { UserDefaults.standard.set(warmth, forKey: "warmth") }
+    }
+    /// 1 = the board's colors; below washes the previews out, above makes them richer.
+    @Published var saturation: Double = UserDefaults.standard.object(forKey: "saturation") as? Double ?? 1 {
+        didSet { UserDefaults.standard.set(saturation, forKey: "saturation") }
+    }
+    var isDefault: Bool { warmth == 0 && saturation == 1 }
+}
+
 struct ContentView: View {
     @ObservedObject var ble: SoftBLE
     @State private var clock = PhaseClock()
+    @State private var detent: PresentationDetent =
+        UserDefaults.standard.string(forKey: "demoExpand") == "1" ? .height(Controls.expandedHeight) : .height(Controls.sheetHeight)
 
     var body: some View {
         ZStack {
@@ -64,8 +81,8 @@ struct ContentView: View {
                         .padding(.horizontal, 16)
                     Spacer(minLength: 12)
                     StylePager(ble: ble, clock: clock)
-                    StyleSwitcher(ble: ble)
-                        .padding(.top, 16)
+                        .padding(.top, 40)      // room below the header
+                        .padding(.bottom, 28)   // and between the style name and the sheet
                     Spacer(minLength: 12)
                     #if targetEnvironment(macCatalyst)
                     // Mac sheets open as centered windows, so the controls stay inline there
@@ -98,15 +115,29 @@ struct ContentView: View {
                 PairView(ble: ble)
             }
         }
+        // a tap anywhere outside the swiped-up sheet drops it back down
+        .simultaneousGesture(TapGesture().onEnded {
+            if detent != .height(Controls.sheetHeight) {
+                withAnimation(.smooth) { detent = .height(Controls.sheetHeight) }
+            }
+        })
         #if !targetEnvironment(macCatalyst)
         .sheet(isPresented: .constant(ble.connected)) {
-            Controls(ble: ble)
-                .padding(.horizontal, 34)
-                .padding(.top, 42)
-                .frame(maxHeight: .infinity, alignment: .top)
-                .presentationDetents([.height(Controls.sheetHeight), .medium])
+            // Laid out once at full height and pinned to the sheet's top (an overlay doesn't
+            // take part in layout), so the sliders stay put while the sheet moves; the sheet
+            // just shows more or less of it.
+            Color.clear
+                .overlay(alignment: .top) {
+                    Controls(ble: ble)
+                        .padding(.horizontal, 34)
+                        .padding(.top, 42)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+                .clipped()
+                .presentationDetents([.height(Controls.sheetHeight), .height(Controls.expandedHeight)], selection: $detent)
                 .presentationDragIndicator(.hidden)
                 .presentationCornerRadius(56)   // top corners match the bottom ones (the display's)
+                .presentationBackground(Color(white: 0.07))   // darker than the default sheet
                 .presentationBackgroundInteraction(.enabled)   // the carousel stays usable
                 .interactiveDismissDisabled()
         }
@@ -126,8 +157,10 @@ struct StylePager: View {
     @State private var shownAt = Date()         // the board's first state lands just after this
 
     /// Card height; the width follows the board's 135x240 screen.
-    private let cardH: CGFloat = 300
+    private let cardH: CGFloat = 325
     private let spacing: CGFloat = 16
+    /// Room under each card for its name.
+    private let nameGap: CGFloat = 16, nameH: CGFloat = 22
     /// The styles repeat this many times, so the carousel wraps around seamlessly
     /// (it starts in the middle; slots are lazy, so only the visible ones exist).
     private let loops = 200
@@ -147,15 +180,24 @@ struct StylePager: View {
             ScrollView(.horizontal) {
                 LazyHStack(spacing: spacing) {
                     ForEach(0..<(n * loops), id: \.self) { i in
-                        let d = min(1, abs(CGFloat(i) - scrollPos))
-                        StyleView(ble: ble, clock: clock, viz: i % n, active: abs(CGFloat(i) - scrollPos) < 1.6)
-                            .frame(width: cardW, height: cardH)
-                            .clipShape(.rect(cornerRadius: 24))
-                            .opacity(1 - 0.65 * d)
-                            .scaleEffect(1 - 0.06 * d)
-                            .onTapGesture { withAnimation(.smooth) { position = i } }
-                            .accessibilityHidden(true)   // the style name below is adjustable
-                            .id(i)
+                        let off = abs(CGFloat(i) - scrollPos)
+                        let d = min(1, off)
+                        VStack(spacing: nameGap) {
+                            StyleView(ble: ble, clock: clock, viz: i % n, active: off < 1.6)
+                                .frame(width: cardW, height: cardH)
+                                .clipShape(.rect(cornerRadius: 24))
+                                .opacity(1 - 0.75 * d)
+                                .scaleEffect(1 - 0.06 * d)
+                            // the name rides along with its card and fades in as it centers
+                            Text(i % n < ble.styles.count ? ble.styles[i % n].name : "")
+                                .font(.headline)
+                                .fixedSize()
+                                .frame(width: cardW, height: nameH)
+                                .opacity(max(0, 1 - 1.8 * off))
+                        }
+                        .onTapGesture { withAnimation(.smooth) { position = i } }
+                        .accessibilityHidden(true)   // the pager itself is the adjustable element
+                        .id(i)
                     }
                 }
                 .scrollTargetLayout()
@@ -173,7 +215,13 @@ struct StylePager: View {
                                          .init(color: .black, location: 0.8), .init(color: .clear, location: 1)],
                                  startPoint: .leading, endPoint: .trailing))
         }
-        .frame(height: cardH)
+        .frame(height: cardH + nameGap + nameH)
+        .accessibilityElement()
+        .accessibilityLabel("Style")
+        .accessibilityValue(ble.viz < ble.styles.count ? ble.styles[ble.viz].name : "")
+        .accessibilityAdjustableAction { dir in
+            ble.setViz(dir == .increment ? (ble.viz + 1) % n : (ble.viz + n - 1) % n)
+        }
         .onAppear {
             shownAt = Date()
             let start = n * (loops / 2) + ble.viz
@@ -203,12 +251,13 @@ struct StyleView: View {
     let viz: Int
     let active: Bool
     @State private var renderer = SoftRenderer()
+    @ObservedObject private var cal = ColorCalibration.shared
 
     var body: some View {
         TimelineView(.animation(paused: !active)) { ctx in
             if active, viz < ble.styles.count,
                let img = renderer.render(viz: viz, stops: ble.styles[viz].stops, hue: ble.hue,
-                                         phase: clock.phase(ctx.date), zoom: ble.zoom) {
+                                         phase: clock.phase(ctx.date), zoom: ble.zoom, warmth: cal.warmth, saturation: cal.saturation) {
                 Image(decorative: img, scale: 1)
                     .resizable()
                     .interpolation(.medium)
@@ -279,11 +328,27 @@ struct Header: View {
 /// Color, speed, scale, screen and brightness. On iPhone they live in a bottom sheet.
 struct Controls: View {
     @ObservedObject var ble: SoftBLE
-    static let sheetHeight: CGFloat = 248
+    @ObservedObject private var cal = ColorCalibration.shared
+    static let sheetHeight: CGFloat = 272
+    /// Swiped up: also shows the Night Shift section, with the previews still in view.
+    static let expandedHeight: CGFloat = 480
 
     var body: some View {
+        VStack(spacing: 0) {
+            sliders
+            #if !targetEnvironment(macCatalyst)
+            // below the fold: always laid out (so nothing moves), revealed by swiping the sheet up
+            Divider()
+                .padding(.top, 36)
+            PhoneDisplaySection(cal: cal)
+                .padding(.top, 24)
+            #endif
+        }
+    }
+
+    private var sliders: some View {
         GlassEffectContainer(spacing: 12) {
-                VStack(spacing: 22) {
+                VStack(spacing: 30) {
                     ControlRow(icon: "paintpalette") {
                         SpectrumSlider(hue: Binding(get: { ble.hue }, set: { ble.setHue($0) }))
                     }
@@ -307,37 +372,37 @@ struct Controls: View {
     }
 }
 
-/// The current style's name, fading through black when it changes; swipe or tap the
-/// carousel to change style.
-struct StyleSwitcher: View {
-    @ObservedObject var ble: SoftBLE
-    @State private var shown = ""
-    @State private var visible = true
-    @State private var fade: Task<Void, Never>?
-
-    private var name: String { ble.viz < ble.styles.count ? ble.styles[ble.viz].name : "" }
+/// Below the board's controls, shown only when the sheet is swiped up: cools the previews to
+/// make up for a warm phone display (Night Shift). A phone setting, not the board's.
+struct PhoneDisplaySection: View {
+    @ObservedObject var cal: ColorCalibration
 
     var body: some View {
-        let n = max(1, ble.styles.count)
-        Text(shown)
-            .font(.headline)
-            .opacity(visible ? 1 : 0)
-            .onAppear { shown = name }
-            .onChange(of: name) { _, new in
-                fade?.cancel()
-                fade = Task { @MainActor in
-                    withAnimation(.easeIn(duration: 0.14)) { visible = false }
-                    try? await Task.sleep(for: .milliseconds(140))
-                    if Task.isCancelled { return }
-                    shown = new
-                    withAnimation(.easeOut(duration: 0.2)) { visible = true }
-                }
+        VStack(alignment: .leading, spacing: 0) {
+            HStack(alignment: .firstTextBaseline) {
+                Text("Calibration")
+                    .font(.headline)
+                Spacer()
+                Button("Reset") { withAnimation(.smooth) { cal.warmth = 0; cal.saturation = 1 } }
+                    .buttonStyle(.plain)
+                    .font(.subheadline)
+                    .foregroundStyle(.secondary)
+                    .opacity(cal.isDefault ? 0 : 1)
+                    .disabled(cal.isDefault)
             }
-            .accessibilityLabel("Style")
-            .accessibilityValue(name)
-            .accessibilityAdjustableAction { dir in
-                ble.setViz(dir == .increment ? (ble.viz + 1) % n : (ble.viz + n - 1) % n)
+            ControlRow(icon: "thermometer.sun") {
+                GlassSlider(value: $cal.warmth, in: 0...1)
+                    .accessibilityLabel("Night Shift correction")
+                    .accessibilityHint("Slide until the previews match your Soft")
             }
+            .padding(.top, 18)
+            ControlRow(icon: "drop.halffull") {
+                GlassSlider(value: $cal.saturation, in: 0.4...1.6)
+                    .accessibilityLabel("Saturation")
+                    .accessibilityHint("Slide until the previews match your Soft")
+            }
+            .padding(.top, 30)
+        }
     }
 }
 
@@ -346,10 +411,10 @@ struct ControlRow<Content: View>: View {
     @ViewBuilder let content: Content
 
     var body: some View {
-        HStack(spacing: 20) {
+        HStack(spacing: 26) {
             Image(systemName: icon)
                 .font(.system(size: 19, weight: .semibold))
-                .foregroundStyle(.secondary)
+                .foregroundStyle(.tertiary)
                 .frame(width: 28)
             content
         }
@@ -360,19 +425,24 @@ struct ControlRow<Content: View>: View {
 /// Hue wraps at 256 (back to red), so the track stops at pink to show red only once.
 struct SpectrumSlider: View {
     @Binding var hue: Int
+    @ObservedObject private var cal = ColorCalibration.shared
     private let knob: CGFloat = 34
     private let top = 232
 
-    static func color(_ h: Int) -> Color {
+    /// The board's color for hue `h`, with the same Night Shift calibration as the previews,
+    /// so a spot on the track looks like what the board will show.
+    static func color(_ h: Int, _ cal: ColorCalibration = .shared) -> Color {
         let c = SoftEngine.hsv(h, 255, 255)
-        return Color(red: Double(c.0) / 255, green: Double(c.1) / 255, blue: Double(c.2) / 255)
+        var px = UInt32(c.0) | UInt32(c.1) << 8 | UInt32(c.2) << 16 | 0xFF00_0000
+        if cal.warmth > 0 || cal.saturation != 1 { px = SoftRenderer.cool(px, cal.warmth, cal.saturation) }
+        return Color(red: Double(px & 0xFF) / 255, green: Double(px >> 8 & 0xFF) / 255, blue: Double(px >> 16 & 0xFF) / 255)
     }
 
     var body: some View {
         GeometryReader { geo in
             let w = geo.size.width, travel = max(1, w - knob)
             let stops = stride(from: 0, through: top, by: 8).map { h in
-                Gradient.Stop(color: Self.color(h), location: (knob / 2 + travel * CGFloat(h) / CGFloat(top)) / w)
+                Gradient.Stop(color: Self.color(h, cal), location: (knob / 2 + travel * CGFloat(h) / CGFloat(top)) / w)
             }
             ZStack(alignment: .leading) {
                 Capsule()
