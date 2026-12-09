@@ -7,15 +7,15 @@ const char PAGE_HTML[] PROGMEM = R"HTML(<!doctype html>
 <meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no,viewport-fit=cover">
 <title>Soft</title>
 <style>
-:root{color-scheme:dark;--pvh:min(30vh,240px);--pw:calc(var(--pvh) * 135 / 240);--h:48px;--k:48px;--p:0px}
+:root{color-scheme:dark;--pvh:min(30vh,240px);--pw:calc(var(--pvh) * 135 / 240);--h:40px;--k:40px;--p:0px}
 html,body{touch-action:manipulation}
 *{box-sizing:border-box;-webkit-tap-highlight-color:transparent}
 body{margin:0 auto;font:18px/1.3 -apple-system,system-ui,sans-serif;background:#000;color:#ddd;
   padding:28px 0 40px;max-width:480px;-webkit-user-select:none;user-select:none}
 .pad{padding:0 max(20px,env(safe-area-inset-right)) 0 max(20px,env(safe-area-inset-left))}
 
-/* palette carousel: each item is a live preview of the board's portrait screen in that
-   palette; the centered one is the selection and mirrors the board exactly */
+/* style carousel: each item is a live preview of the board's portrait screen in that
+   visualization; the centered one is the selection and mirrors the board exactly */
 .strip{position:relative;display:flex;gap:14px;overflow-x:auto;scroll-snap-type:x mandatory;scrollbar-width:none;
   padding:0 calc(50% - var(--pw)/2) 10px}
 .strip{-webkit-mask-image:linear-gradient(90deg,transparent,#000 28%,#000 72%,transparent);
@@ -35,7 +35,7 @@ body{margin:0 auto;font:18px/1.3 -apple-system,system-ui,sans-serif;background:#
 .sl,.sw{position:relative;height:var(--h);border-radius:calc(var(--h)/2);background:#141414;cursor:pointer;transition:opacity .2s,background .2s}
 .sl,.sw{touch-action:none}
 /* invisible hit area larger than the visible track */
-.sl:before,.sw:before{content:"";position:absolute;inset:-14px -6px}
+.sl:before,.sw:before{content:"";position:absolute;inset:-18px -6px}
 .sl .fill{position:absolute;top:0;bottom:0;left:0;border-radius:calc(var(--h)/2);background:#262626}
 .knob{position:absolute;top:var(--p);width:var(--k);height:var(--k);border-radius:50%;
   background:#e6e6e6;color:#000;display:grid;place-items:center;transition:transform .15s}
@@ -55,6 +55,8 @@ body{margin:0 auto;font:18px/1.3 -apple-system,system-ui,sans-serif;background:#
 #bat[hidden]{display:flex;visibility:hidden}
 #batcv{display:block;image-rendering:pixelated}   /* sized in JS to whole device pixels */
 .sl.off{pointer-events:none}   /* disabled while the screen is off */
+/* color: a hue slider whose track is the spectrum and whose knob is the picked color */
+.sl.spectrum .knob{box-shadow:inset 0 0 0 4px #e6e6e6}
 #err{display:none;color:#777;text-align:center;margin-top:24px;font-size:17px}
 </style>
 </head><body>
@@ -68,69 +70,193 @@ const $ = id => document.getElementById(id);
 let S = null;
 
 // ---------------------------------------------------------------- preview
-// A copy of the firmware's plasma math, run against the board's clock.
-const W = 135, H = 240;
+// A copy of the firmware's visualizations, run against the board's clock. Same integer
+// math as soft.ino, so each preview matches the screen pixel for pixel.
+const W = 135, H = 240, WRAP = 4096;
 const SIN = new Int8Array(256);
 for (let i = 0; i < 256; i++) SIN[i] = Math.trunc(127 * Math.sin(i * 2 * Math.PI / 256));
 const isin = a => SIN[a & 255];
 const f32 = Math.fround;
+const P = {phase:0, drift:0};
 
-let PALS = [];   // [[ [r,g,b], ... ], ...]
-const P = {from:0, to:0, fadeStart:0, phase:0, drift:0, fade:2000};
-
-const hex = h => [1, 3, 5].map(i => parseInt(h.substr(i, 2), 16));
-function sample(p, i) {
-  const n = p.length, pos = i * n, seg = pos >> 8, frac = pos & 255;
-  const a = p[seg % n], b = p[(seg + 1) % n];
-  return a.map((c, j) => c + Math.trunc((b[j] - c) * frac / 256));
-}
 // RGB565 like the panel, expanded back to 8 bits per channel
 const to565 = (r, g, b) => {
   r &= 0xF8; g &= 0xFC; b &= 0xF8;
   return (255 << 24) | ((b | b >> 5) << 16) | ((g | g >> 6) << 8) | (r | r >> 5);
 };
+function hsv(h, s, v) {
+  h &= 255;
+  const region = Math.trunc(h / 43), rem = (h - region * 43) * 6;
+  const p = (v * (255 - s)) >> 8, q = (v * (255 - ((s * rem) >> 8))) >> 8, t = (v * (255 - ((s * (255 - rem)) >> 8))) >> 8;
+  return [[v, t, p], [q, v, p], [p, v, t], [p, q, v], [t, p, v], [v, p, q]][region];
+}
+// buildLut() from soft.ino; stops come from the board ([pos, hue offset, sat, val])
+function buildLut(vi, hue) {
+  const L = new Uint32Array(256), stops = S.vizzes[vi].stops;
+  if (!stops.length) {   // Topo: terraces + contour lines
+    for (let i = 0; i < 256; i++) {
+      const band = i >> 5, w = i & 31;
+      L[i] = to565(...(w < 2 ? hsv(hue + 16, 50, 255) : hsv(hue + band * 5, 230 - band * 20, 40 + band * 26)));
+    }
+    return L;
+  }
+  const c = stops.map(s => hsv(hue + s[1], s[2], s[3]));
+  for (let i = 0, j = 0; i < 256; i++) {
+    while (j < stops.length - 2 && i > stops[j + 1][0]) j++;
+    const span = stops[j + 1][0] - stops[j][0], f = i - stops[j][0], a = c[j], b = c[j + 1];
+    L[i] = to565(...a.map((x, n) => x + Math.trunc((b[n] - x) * f / span)));
+  }
+  return L;
+}
 
-const idx = new Uint8Array(W * H);     // palette index per pixel, shared by every preview
-const views = [];                      // one canvas per palette
+// tables built once, as in initTables()
+const fallTab = new Uint8Array(H), tunDist = new Uint16Array(120 * 68), tunAng = new Uint8Array(120 * 68);
+for (let d = 0; d < H; d++) { const g = 255 - ((d * 3) >> 1); fallTab[d] = g > 0 ? (g * g) >> 8 : 0; }
+for (let ay = 0; ay < 120; ay++)
+  for (let ax = 0; ax < 68; ax++) {
+    const dx = 2 * ax, dy = 2 * ay + 1;
+    tunDist[ay * 68 + ax] = Math.trunc(Math.sqrt(dx * dx + dy * dy));
+    tunAng[ay * 68 + ax] = Math.trunc(Math.atan2(dy, dx) * 128 / Math.PI);
+  }
+const col = new Int32Array(W + H), row = new Int32Array(H), diag = new Int32Array(W + H);
+
+// Each fills out[] (palette index per pixel). t = whole phase units, kq = 256/zoom.
+const VIZ = [
+  function plasma(out, t, kq, zoom) {
+    const k = f32(1 / f32(zoom)), t2 = t >> 1;
+    for (let x = 0; x < W; x++) col[x] = isin(Math.trunc(f32(x * 3 * k)) + t);
+    for (let y = 0; y < H; y++) row[y] = isin(Math.trunc(f32(y * 2 * k)) - t) + isin(Math.trunc(f32(f32(y * k) / 2)) + t2);
+    for (let i = 0; i < W + H; i++) diag[i] = isin(Math.trunc(f32(i * 2 * k)) + t2);
+    for (let y = 0, o = 0; y < H; y++)
+      for (let x = 0; x < W; x++, o++) out[o] = (((col[x] + row[y] + diag[x + y]) >> 2) + t) & 255;
+  },
+  function silk(out, t, kq) {
+    for (let y = 0, o = 0; y < H; y++) {
+      const sy = (y * kq) >> 8, wy = isin(sy * 2 - t) >> 1;
+      for (let x = 0; x < W; x++, o++) {
+        const sx = (x * kq) >> 8;
+        out[o] = isin(sx * 2 + sy * 3 - t + wy + (isin(sx * 3 + (t >> 1)) >> 1) + isin(((sx + sy) >> 1) + (t >> 2))) + 128;
+      }
+    }
+  },
+  function lava(out, t, kq) {
+    const N = 5, bx = [], by = [], r2 = [], dy2 = [];
+    for (let i = 0; i < N; i++) {
+      bx[i] = 67 + ((isin((t >> 2) * (1 + i % 3) + i * 51) * 50) >> 7);
+      by[i] = 120 + ((isin((t >> 3) * (1 + i % 2) + i * 97 + 64) * 95) >> 7);
+      const r = Math.trunc(((16 + i * 3) * 256) / kq);
+      r2[i] = r * r * 64;
+    }
+    for (let y = 0, o = 0; y < H; y++) {
+      for (let i = 0; i < N; i++) dy2[i] = (y - by[i]) * (y - by[i]);
+      for (let x = 0; x < W; x++, o++) {
+        let s = 0;
+        for (let i = 0; i < N; i++) { const dx = x - bx[i]; s += (r2[i] / (dx * dx + dy2[i] + 1)) | 0; }
+        out[o] = s > 127 ? 255 : s * 2;
+      }
+    }
+  },
+  function ripples(out, t, kq) {
+    const ax = 67 + ((isin((t >> 2) + 10) * 45) >> 7), ay = 120 + ((isin((t >> 3) + 64) * 85) >> 7);
+    const bx = 67 + ((isin((t >> 2) * 2 + 140) * 50) >> 7), by = 120 + ((isin((t >> 3) * 3 + 200) * 90) >> 7);
+    const m = kq * 10;
+    for (let y = 0, o = 0; y < H; y++) {
+      const day = (y - ay) * (y - ay), dby = (y - by) * (y - by);
+      let d0 = Math.trunc(Math.sqrt(ax * ax + day)), d1 = Math.trunc(Math.sqrt(bx * bx + dby));
+      for (let x = 0; x < W; x++, o++) {
+        const n0 = (x - ax) * (x - ax) + day, n1 = (x - bx) * (x - bx) + dby;
+        while (d0 * d0 > n0) d0--;
+        while ((d0 + 1) * (d0 + 1) <= n0) d0++;
+        while (d1 * d1 > n1) d1--;
+        while ((d1 + 1) * (d1 + 1) <= n1) d1++;
+        out[o] = ((isin(((d0 * m) >> 8) - t * 2) + isin(((d1 * m) >> 8) - t * 2)) >> 1) + 128;
+      }
+    }
+  },
+  function aurora(out, t, kq) {
+    for (let x = 0; x < W; x++) {
+      const s = (x * kq) >> 8;
+      col[x] = 175 + ((isin(s * 2 + (t >> 1)) * 30) >> 7) + ((isin(s * 5 - t) * 10) >> 7);
+      const a = 150 + ((isin(s * 7 + t) * 50) >> 7) + ((isin(s * 3 - (t >> 1) + 40) * 50) >> 7) + ((isin(s * 19 + (t >> 2)) * 25) >> 7);
+      diag[x] = Math.min(255, Math.max(0, a));
+    }
+    for (let y = 0, o = 0; y < H; y++)
+      for (let x = 0; x < W; x++, o++) {
+        const dy = col[x] - y;
+        let f;
+        if (dy >= 0) f = fallTab[dy < H ? dy : H - 1];
+        else { const g = 255 + dy * 26; f = g > 0 ? (g * g) >> 8 : 0; }
+        out[o] = (diag[x] * f) >> 8;
+      }
+  },
+  function tunnel(out, t, kq) {
+    for (let y = 0, o = 0; y < H; y++) {
+      const down = y >= 120, ay = down ? y - 120 : 119 - y;
+      for (let x = 0; x < W; x++, o++) {
+        const right = x >= 67, ax = right ? x - 67 : 67 - x;
+        const a = tunAng[ay * 68 + ax], d = tunDist[ay * 68 + ax];
+        const ang = (right ? (down ? a : 256 - a) : (down ? 128 - a : 128 + a)) & 255;
+        out[o] = d >= 16 ? (Math.trunc((kq * 48) / (d + 6)) + t * 2 + ang + (isin(ang * 3 + t) >> 3)) & 255 : 0;
+      }
+    }
+  },
+  function kaleido(out, t, kq) {
+    for (let y = 0, o = 0; y < H; y++)
+      for (let x = 0; x < W; x++, o++) {
+        let fx = Math.abs(x - 67), fy = Math.abs(y - 120);
+        if (fx > fy) { const s = fx; fx = fy; fy = s; }
+        const u = (fx * kq) >> 8, w = (fy * kq) >> 8;
+        const v = isin(u * 3 + t) + isin(w * 2 - t + (isin(u * 2 + (t >> 1)) >> 2)) + isin(((u * w) >> 4) + (t >> 1));
+        out[o] = ((v >> 1) + t) & 255;
+      }
+  },
+  function topo(out, t, kq) {
+    for (let y = 0, o = 0; y < H; y++) {
+      const sy = (y * kq) >> 8, ry = isin(((sy * 3) >> 1) - (t >> 2));
+      for (let x = 0; x < W; x++, o++) {
+        const sx = (x * kq) >> 8;
+        out[o] = ((isin(sx * 2 + (t >> 2)) + ry + isin(sx + sy + (t >> 3)) + isin((((sx - sy) * 3) >> 1) + (t >> 2) + 100)) >> 2) + 128;
+      }
+    }
+  },
+];
+
+const idx = new Uint8Array(W * H);   // palette index per pixel, reused by every preview
+const views = [];                    // one canvas per visualization
+let lutHue = -1;
 
 function addView(canvas, i) {
   const ctx = canvas.getContext('2d'), img = ctx.createImageData(W, H);
-  const own = new Uint32Array(256);
-  for (let j = 0; j < 256; j++) own[j] = to565(...sample(PALS[i], j));
-  views.push({canvas, ctx, img, px: new Uint32Array(img.data.buffer), lut: own});
-}
-const col = new Int32Array(W), row = new Int32Array(H), diag = new Int32Array(W + H);
-
-function localGoTo(i, now) {
-  P.from = P.to; P.to = i; P.fadeStart = now;
+  views.push({canvas, ctx, img, px: new Uint32Array(img.data.buffer), viz: i, lut: null});
 }
 
-let lastT = performance.now();
+let lastT = performance.now(), frameNo = 0;
 function frame(now) {
   requestAnimationFrame(frame);
   const dt = now - lastT; lastT = now;
-  if (!S || !PALS.length) return;
+  if (!S || !views.length) return;
+  frameNo++;
 
   // advance like the board, easing out any drift reported by the last sync
   const nudge = P.drift * 0.1; P.drift -= nudge;
-  P.phase = ((P.phase + 2 * S.speed * dt / 33 + nudge) % 512 + 512) % 512;
+  P.phase = ((P.phase + 2 * S.speed * dt / 33 + nudge) % WRAP + WRAP) % WRAP;
+  const t = Math.trunc(P.phase), kq = Math.trunc(f32(256 / f32(S.zoom)));
 
-  const t = Math.trunc(P.phase), k = f32(1 / f32(S.zoom)), t2 = t >> 1;
-  for (let x = 0; x < W; x++) col[x] = isin(Math.trunc(f32(x * 3 * k)) + t);
-  for (let y = 0; y < H; y++) row[y] = isin(Math.trunc(f32(y * 2 * k)) - t) + isin(Math.trunc(f32(f32(y * k) / 2)) + t2);
-  for (let i = 0; i < W + H; i++) diag[i] = isin(Math.trunc(f32(i * 2 * k)) + t2);
-  for (let y = 0, o = 0; y < H; y++)
-    for (let x = 0; x < W; x++, o++)
-      idx[o] = (((col[x] + row[y] + diag[x + y]) >> 2) + t) & 255;
+  if (S.hue !== lutHue) { lutHue = S.hue; views.forEach(v => v.lut = buildLut(v.viz, S.hue)); }
 
   // The backlight looks far brighter at low PWM than a linear scale suggests, so the
   // preview follows a perceptual (gamma) curve: PWM 5 -> ~17%, half -> ~73%.
   const filter = `brightness(${Math.pow(S.brightness / 255, 0.45).toFixed(3)})`;
-  views.forEach((v, i) => {
-    const L = v.lut, px = v.px;   // each preview always shows its own palette (no crossfade)
+  const strip = $('pals'), left = strip.scrollLeft, right = left + strip.clientWidth;
+  views.forEach(v => {
+    const c = v.canvas;
+    if (c.offsetLeft + c.offsetWidth < left || c.offsetLeft > right) return;   // off screen
+    if (!c.classList.contains('on') && frameNo % 3) return;   // dimmed neighbors: every 3rd frame
+    VIZ[v.viz](idx, t, kq, S.zoom);
+    const L = v.lut, px = v.px;
     for (let o = 0; o < idx.length; o++) px[o] = L[idx[o]];
     v.ctx.putImageData(v.img, 0, 0);
-    if (v.canvas.style.filter !== filter) v.canvas.style.filter = filter;
+    if (c.style.filter !== filter) c.style.filter = filter;
   });
   drawBatteryBadge(now);
 }
@@ -139,14 +265,9 @@ requestAnimationFrame(frame);
 // Line the preview's clock up with the board's.
 function sync(ns, sentAt) {
   const now = performance.now(), half = (now - sentAt) / 2;
-  const remote = (ns.phase + 2 * ns.speed * half / 33) % 512;
-  let d = ((remote - P.phase) % 512 + 768) % 512 - 256;   // shortest way round
+  const remote = (ns.phase + 2 * ns.speed * half / 33) % WRAP;
+  const d = ((remote - P.phase) % WRAP + WRAP * 1.5) % WRAP - WRAP / 2;   // shortest way round
   if (Math.abs(d) > 40) { P.phase = remote; P.drift = 0; } else P.drift = d;
-  if (!(Date.now() - (touched.palette || 0) < HOLD_MS)) {
-    P.from = ns.from; P.to = ns.palette;
-    P.fadeStart = now - half - ns.sinceFade;
-  }
-  P.fade = ns.fade || 2000;
 }
 
 // ---------------------------------------------------------------- requests
@@ -165,7 +286,6 @@ async function call(url) {
     $('err').style.display = 'none';
     if (my < applied) return;   // a newer response already landed
     applied = my;
-    if (!PALS.length) PALS = ns.palettes.map(p => p.colors.map(hex));
     sync(ns, sentAt);
     const now = Date.now();
     if (S) for (const k in touched) if (now - touched[k] < HOLD_MS) ns[k] = S[k];
@@ -178,7 +298,6 @@ const set = (k, v) => {
   const now = Date.now();
   S[k] = v;
   touched[k] = now;
-  if (k === 'palette') localGoTo(v, performance.now());
   render();
   return call(`/api/set?${k}=${encodeURIComponent(typeof v === 'boolean' ? (v ? 1 : 0) : v)}`);
 };
@@ -190,9 +309,10 @@ const ICON = {
   on: '<path d="M12 3v8"/><path d="M6.3 6.8a8 8 0 1 0 11.4 0"/>',
   brightness: '<circle cx="12" cy="12" r="3.5"/><path d="M12 3v2M12 19v2M3 12h2M19 12h2M5.6 5.6L7 7M17 17l1.4 1.4M5.6 18.4L7 17M17 7l1.4-1.4"/>',
 };
-const svg = k => `<svg viewBox="0 0 24 24" width="22" height="22" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round">${ICON[k]}</svg>`;
+const svg = k => `<svg viewBox="0 0 24 24" width="19" height="19" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round">${ICON[k]}</svg>`;
 
 const SLIDERS = {
+  hue:        {min:0,   max:255, step:1,    spectrum:true},
   speed:      {min:0,   max:4,   step:0.05, fmt:v => v == 0 ? 'paused' : (+v).toFixed(2) + '×'},
   zoom:       {min:0.4, max:3,   step:0.05, fmt:v => (+v).toFixed(2) + '×'},
   brightness: {min:5,   max:255, step:1,    fmt:v => Math.round(v / 2.55) + '%'},
@@ -201,8 +321,18 @@ const SLIDERS = {
 function makeSlider(k) {
   const s = SLIDERS[k];
   const el = document.createElement('div');
-  el.className = 'sl';
-  el.innerHTML = `<div class="fill"></div><span class="v"></span><div class="knob">${svg(k)}</div>`;
+  el.className = 'sl' + (s.spectrum ? ' spectrum' : '');
+  el.innerHTML = s.spectrum ? '<div class="knob"></div>'
+    : `<div class="fill"></div><span class="v"></span><div class="knob">${svg(k)}</div>`;
+  if (s.spectrum) {
+    // the track shows each hue under the spot the knob's center would sit for it
+    const g = [];
+    for (let i = 0; i <= 16; i++) {
+      const h = Math.min(255, i * 16);
+      g.push(`rgb(${hsv(h, 255, 255)}) calc(var(--k) / 2 + (100% - var(--k)) * ${h / 255})`);
+    }
+    el.style.background = `linear-gradient(90deg, ${g.join(',')})`;
+  }
   s.el = el;
 
   let last = 0, timer;
@@ -251,8 +381,9 @@ function makeSlider(k) {
 function paint(k) {
   const s = SLIDERS[k], el = s.el;
   const f = (S[k] - s.min) / (s.max - s.min);
-  const knob = el.querySelector('.knob'), pad = knob.offsetTop, kw = knob.offsetWidth || 48;
+  const knob = el.querySelector('.knob'), pad = knob.offsetTop, kw = knob.offsetWidth || 40;
   knob.style.left = `calc(${pad}px + (100% - ${kw + 2 * pad}px) * ${f})`;
+  if (s.spectrum) { knob.style.background = `rgb(${hsv(S[k], 255, 255)})`; return; }
   el.querySelector('.fill').style.width = `calc(${kw + 2 * pad}px + (100% - ${kw + 2 * pad}px) * ${f})`;
 
   // value sits just right of the knob, or just left of it when there's no room
@@ -267,7 +398,7 @@ function paint(k) {
 addEventListener('resize', () => { if (S) for (const k in SLIDERS) paint(k); });
 
 function build() {
-  S.palettes.forEach((p, i) => {
+  S.vizzes.forEach((p, i) => {
     const b = document.createElement('canvas');
     b.className = 'pal';
     b.width = W; b.height = H;
@@ -282,6 +413,7 @@ function build() {
     $('pals').appendChild(b);
   });
   $('pals').addEventListener('scroll', onStripScroll, {passive: true});
+  $('pals').addEventListener('scrollend', settle);
 
   const field = (label, el, fixed) => {
     const f = document.createElement('div');
@@ -298,8 +430,9 @@ function build() {
   };
 
 
+  row(field('Color', makeSlider('hue')));
   row(field('Speed', makeSlider('speed')));
-  row(field('Blob size', makeSlider('zoom')));
+  row(field('Scale', makeSlider('zoom')));
   swEl = document.createElement('div');
   swEl.className = 'sw';
   swEl.setAttribute('role', 'switch');
@@ -309,7 +442,7 @@ function build() {
   row(field('Screen', swEl, true), field('Brightness', makeSlider('brightness')));
 }
 
-// Palette strip: whatever is swiped into the middle becomes the palette.
+// Style strip: whatever is swiped into the middle becomes the visualization.
 let centered = -1, userScroll = false, progScrollUntil = 0, settleTimer;
 
 function nearestPal() {
@@ -328,12 +461,16 @@ function onStripScroll() {
   userScroll = true;
   highlight(nearestPal());
   clearTimeout(settleTimer);
-  settleTimer = setTimeout(() => {
-    userScroll = false;
-    const i = nearestPal();
-    centered = i;
-    if (i !== S.palette) set('palette', i); else render();
-  }, 160);
+  settleTimer = setTimeout(settle, 160);   // fallback for browsers without scrollend
+}
+// Swipe finished: select whatever is centered. scrollend fires the moment snapping stops.
+function settle() {
+  clearTimeout(settleTimer);
+  if (!userScroll) return;
+  userScroll = false;
+  const i = nearestPal();
+  centered = i;
+  if (i !== S.viz) set('viz', i); else render();
 }
 
 // Battery readout: a pixel-for-pixel copy of the board's drawBattery() (same ring,
@@ -464,13 +601,13 @@ function render() {
   if (S.id) $('name').textContent = `Soft Series ${S.id}`;
   if (!$('pals').children.length) build();
   if (!userScroll) {
-    highlight(S.palette);
-    if (centered !== S.palette) {
-      const strip = $('pals'), b = strip.children[S.palette];
+    highlight(S.viz);
+    if (centered !== S.viz) {
+      const strip = $('pals'), b = strip.children[S.viz];
       progScrollUntil = performance.now() + (centered < 0 ? 100 : 800);
       strip.scrollTo({left: b.offsetLeft + b.offsetWidth / 2 - strip.clientWidth / 2,
                       behavior: centered < 0 ? 'instant' : 'smooth'});
-      centered = S.palette;
+      centered = S.viz;
     }
   }
   swEl.classList.toggle('on', !!S.on);

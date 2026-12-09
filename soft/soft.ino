@@ -1,5 +1,6 @@
-// Soft: plasma for the Adafruit Feather ESP32-S3 TFT, cycling through color palettes.
-// Drawn into an off-screen canvas and pushed to the display in one go (no flicker).
+// Soft: soft, flowing visualizations for the Adafruit Feather ESP32-S3 TFT. Eight styles,
+// all colored from one hue the user picks. Drawn into an off-screen canvas and pushed to
+// the display in one go (no flicker).
 //
 // The board runs its own Wi-Fi access point. Join it from a phone or Mac and a
 // control page opens (captive portal), or browse to http://soft.local
@@ -38,7 +39,6 @@ String apName;
 #define W 135
 #define H 240
 #define FRAME_MS 33   // ~30 fps cap
-#define FADE_MS 0     // crossfade between palettes (0 = switch instantly)
 
 Adafruit_ST7789 tft(TFT_CS, TFT_DC, TFT_RST);
 GFXcanvas16 canvas(W, H);
@@ -47,32 +47,47 @@ DNSServer dns;
 Preferences prefs;
 
 struct RGB { uint8_t r, g, b; };
-struct Palette { const char *name; uint8_t n; RGB c[6]; };   // cyclic gradient stops
+// A color stop: position in the 256-entry color table, and a color given relative to the
+// user's hue (hue offset, saturation, value). Every visualization colors itself from these.
+struct Stop { uint8_t pos; int16_t dh; uint8_t s, v; };
+struct Viz { const char *name; const Stop *stops; uint8_t n; };
 
-const Palette palettes[] = {
-  {"Pastel rainbow", 6, {{255,150,150}, {255,230,140}, {160,240,150}, {140,220,255}, {170,160,255}, {255,160,230}}},
-  {"Sunset",         5, {{255,94,77}, {255,170,90}, {255,225,150}, {210,80,160}, {90,40,140}}},
-  {"Ocean",          5, {{0,40,90}, {0,120,180}, {80,210,220}, {220,255,250}, {0,90,140}}},
-  {"Cotton candy",   4, {{255,150,200}, {255,235,245}, {150,220,255}, {200,160,255}}},
-  {"Fire",           5, {{40,0,0}, {200,30,0}, {255,160,0}, {255,250,200}, {150,20,0}}},
-  {"Vaporwave",      4, {{255,0,180}, {120,0,255}, {0,220,255}, {255,120,220}}},
-  {"Forest",         4, {{20,80,40}, {120,200,60}, {240,250,150}, {60,160,120}}},
+// Keep in sync with the JS copy in page.h (the stops are sent to the page in /api/state).
+const Stop S_PLASMA[]  = {{0,0,150,255}, {51,21,110,255}, {102,43,60,255}, {153,-21,140,255}, {204,-43,170,245}, {255,0,150,255}};
+const Stop S_SILK[]    = {{0,0,240,60}, {100,0,200,200}, {140,8,50,255}, {170,0,170,230}, {255,-10,240,60}};
+const Stop S_LAVA[]    = {{0,128,180,22}, {96,128,160,45}, {116,0,255,150}, {128,0,240,255}, {180,16,150,255}, {255,28,50,255}};
+const Stop S_RIPPLES[] = {{0,0,255,40}, {90,0,240,150}, {170,12,170,240}, {230,24,60,255}, {255,24,20,255}};
+const Stop S_AURORA[]  = {{0,150,200,10}, {90,0,255,110}, {170,24,200,230}, {230,48,120,255}, {255,56,40,255}};
+const Stop S_TUNNEL[]  = {{0,0,255,20}, {64,0,220,220}, {110,10,60,255}, {150,128,160,200}, {200,128,230,70}, {255,0,255,20}};
+const Stop S_KALEIDO[] = {{0,0,230,250}, {60,40,140,255}, {110,85,230,190}, {160,85,255,40}, {210,-30,220,200}, {255,0,230,250}};
+
+#define N(a) (sizeof(a) / sizeof(a[0]))
+enum { V_PLASMA, V_SILK, V_LAVA, V_RIPPLES, V_AURORA, V_TUNNEL, V_KALEIDO, V_TOPO };
+const Viz vizzes[] = {
+  {"Plasma",  S_PLASMA,  N(S_PLASMA)},
+  {"Silk",    S_SILK,    N(S_SILK)},
+  {"Lava",    S_LAVA,    N(S_LAVA)},
+  {"Ripples", S_RIPPLES, N(S_RIPPLES)},
+  {"Aurora",  S_AURORA,  N(S_AURORA)},
+  {"Tunnel",  S_TUNNEL,  N(S_TUNNEL)},
+  {"Kaleido", S_KALEIDO, N(S_KALEIDO)},
+  {"Topo",    nullptr,   0},           // terraces + contour lines, built in buildLut()
 };
-const int NPAL = sizeof(palettes) / sizeof(palettes[0]);
+const int NVIZ = N(vizzes);
 
 // ---- user-controllable settings (persisted)
 struct Settings {
-  int palette = 0;
+  int viz = 0;
+  int hue = 190;          // 0..255 around the color wheel
   float speed = 1.0f;     // 0 = paused
-  float zoom = 1.0f;      // >1 = bigger blobs
+  float zoom = 1.0f;      // >1 = bigger shapes
   int brightness = 255;   // backlight 0..255
   bool screenOn = true;   // off = backlight off + panel asleep; Wi-Fi stays up (not persisted)
 } cfg;
 
 // ---- animation state
-int fromPal = 0, toPal = 0;
-uint32_t fadeStart = 0;
-float phase = 0;          // advances 2*speed per 33 ms, wrapped to 0..512
+#define PHASE_WRAP 4096.0f   // every time term repeats within this (t>>4 at most)
+float phase = 0;          // advances 2*speed per 33 ms
 uint32_t lastFrame = 0;
 bool dirty = false;
 uint32_t dirtyAt = 0;
@@ -255,30 +270,53 @@ uint16_t rgb(uint8_t r, uint8_t g, uint8_t b) {
 
 uint16_t lut[256];
 
-RGB sample(const Palette &p, int i) {
-  int pos = i * p.n;                 // 0 .. 256*n
-  int seg = pos >> 8, frac = pos & 255;
-  const RGB &a = p.c[seg % p.n], &b = p.c[(seg + 1) % p.n];
-  return {(uint8_t)(a.r + (b.r - a.r) * frac / 256),
-          (uint8_t)(a.g + (b.g - a.g) * frac / 256),
-          (uint8_t)(a.b + (b.b - a.b) * frac / 256)};
-}
-
-// Build the 256-entry color table, blending palette a into b by mix (0..256).
-void buildLut(const Palette &a, const Palette &b, int mix) {
-  for (int i = 0; i < 256; i++) {
-    RGB x = sample(a, i), y = sample(b, i);
-    lut[i] = rgb(x.r + (y.r - x.r) * mix / 256,
-                 x.g + (y.g - x.g) * mix / 256,
-                 x.b + (y.b - x.b) * mix / 256);
+// Integer HSV -> RGB (h wraps at 256). Mirrored exactly in page.h.
+RGB hsv(int h, int s, int v) {
+  h &= 255;
+  int region = h / 43, rem = (h - region * 43) * 6;
+  uint8_t p = (v * (255 - s)) >> 8;
+  uint8_t q = (v * (255 - ((s * rem) >> 8))) >> 8;
+  uint8_t t = (v * (255 - ((s * (255 - rem)) >> 8))) >> 8;
+  switch (region) {
+    case 0: return {(uint8_t)v, t, p};
+    case 1: return {q, (uint8_t)v, p};
+    case 2: return {p, (uint8_t)v, t};
+    case 3: return {p, q, (uint8_t)v};
+    case 4: return {t, p, (uint8_t)v};
+    default: return {(uint8_t)v, p, q};
   }
 }
 
+// The 256-entry color table for a visualization in the given hue.
+void buildLut(int v, int hue) {
+  const Viz &z = vizzes[v];
+  if (v == V_TOPO) {
+    // 8 terraces getting lighter and less saturated, with a bright contour line at each step
+    for (int i = 0; i < 256; i++) {
+      int band = i >> 5, w = i & 31;
+      RGB c = w < 2 ? hsv(hue + 16, 50, 255) : hsv(hue + band * 5, 230 - band * 20, 40 + band * 26);
+      lut[i] = rgb(c.r, c.g, c.b);
+    }
+    return;
+  }
+  RGB c[8];
+  for (int j = 0; j < z.n; j++) c[j] = hsv(hue + z.stops[j].dh, z.stops[j].s, z.stops[j].v);
+  int j = 0;
+  for (int i = 0; i < 256; i++) {
+    while (j < z.n - 2 && i > z.stops[j + 1].pos) j++;
+    int span = z.stops[j + 1].pos - z.stops[j].pos, f = i - z.stops[j].pos;
+    const RGB &a = c[j], &b = c[j + 1];
+    lut[i] = rgb(a.r + (b.r - a.r) * f / span, a.g + (b.g - a.g) * f / span, a.b + (b.b - a.b) * f / span);
+  }
+}
+
+// ---- visualizations
+// Each one writes lut[] colors into the canvas. t = whole phase units (0..4095); kq = 256/zoom,
+// so coordinates scaled by kq>>8 grow features as zoom goes up. All integer math (plasma
+// aside) so the page's JS copy matches pixel for pixel.
 int colTerm[W], rowTerm[H], diagTerm[W + H];
 
-void drawPlasma() {
-  uint16_t *buf = canvas.getBuffer();
-  int t = (int)phase;
+void drawPlasma(uint16_t *buf, int t) {
   float k = 1.0f / cfg.zoom;
   for (int x = 0; x < W; x++) colTerm[x] = isin((int)(x * 3 * k) + t);
   for (int y = 0; y < H; y++) rowTerm[y] = isin((int)(y * 2 * k) - t) + isin((int)(y * k / 2) + t / 2);
@@ -292,17 +330,158 @@ void drawPlasma() {
   }
 }
 
-void goToPalette(int p) {
-  fromPal = toPal;
-  toPal = p;
-  fadeStart = millis();
-  cfg.palette = p;
+// Glossy folds: one sine band, its coordinate warped by slower sines.
+void drawSilk(uint16_t *buf, int t, int kq) {
+  for (int y = 0; y < H; y++) {
+    int sy = (y * kq) >> 8, wy = (isin(sy * 2 - t) >> 1);
+    for (int x = 0; x < W; x++) {
+      int sx = (x * kq) >> 8;
+      int a = sx * 2 + sy * 3 - t + wy + (isin(sx * 3 + (t >> 1)) >> 1) + isin(((sx + sy) >> 1) + (t >> 2));
+      buf[y * W + x] = lut[isin(a) + 128];
+    }
+  }
+}
+
+// Lava lamp: metaballs drifting on slow Lissajous paths.
+#define NBALL 5
+void drawLava(uint16_t *buf, int t, int kq) {
+  int bx[NBALL], by[NBALL], r2[NBALL], dy2[NBALL];
+  for (int i = 0; i < NBALL; i++) {
+    bx[i] = 67 + ((isin((t >> 2) * (1 + i % 3) + i * 51) * 50) >> 7);
+    by[i] = 120 + ((isin((t >> 3) * (1 + i % 2) + i * 97 + 64) * 95) >> 7);
+    int r = ((16 + i * 3) * 256) / kq;
+    r2[i] = r * r * 64;
+  }
+  for (int y = 0; y < H; y++) {
+    for (int i = 0; i < NBALL; i++) dy2[i] = (y - by[i]) * (y - by[i]);
+    for (int x = 0; x < W; x++) {
+      int s = 0;
+      for (int i = 0; i < NBALL; i++) {
+        int dx = x - bx[i];
+        s += r2[i] / (dx * dx + dy2[i] + 1);
+      }
+      buf[y * W + x] = lut[s > 127 ? 255 : s * 2];
+    }
+  }
+}
+
+// Two wandering sources sending out rings that interfere.
+void drawRipples(uint16_t *buf, int t, int kq) {
+  int ax = 67 + ((isin((t >> 2) + 10) * 45) >> 7), ay = 120 + ((isin((t >> 3) + 64) * 85) >> 7);
+  int bx = 67 + ((isin((t >> 2) * 2 + 140) * 50) >> 7), by = 120 + ((isin((t >> 3) * 3 + 200) * 90) >> 7);
+  int m = kq * 10;
+  for (int y = 0; y < H; y++) {
+    int day = (y - ay) * (y - ay), dby = (y - by) * (y - by);
+    // floor(sqrt()) of the distance, stepped along the row from the last value (moves <= 1
+    // per pixel), which is much cheaper than sqrtf per pixel and gives the same integers
+    int d0 = (int)sqrtf((float)(ax * ax + day)), d1 = (int)sqrtf((float)(bx * bx + dby));
+    for (int x = 0; x < W; x++) {
+      int n0 = (x - ax) * (x - ax) + day, n1 = (x - bx) * (x - bx) + dby;
+      while (d0 * d0 > n0) d0--;
+      while ((d0 + 1) * (d0 + 1) <= n0) d0++;
+      while (d1 * d1 > n1) d1--;
+      while ((d1 + 1) * (d1 + 1) <= n1) d1++;
+      int v = isin(((d0 * m) >> 8) - t * 2) + isin(((d1 * m) >> 8) - t * 2);
+      buf[y * W + x] = lut[(v >> 1) + 128];
+    }
+  }
+}
+
+// Curtains rising from a bright, wavy lower edge and fading upward, with vertical rays.
+uint8_t fallTab[H];
+int topTerm[W], ampTerm[W];
+void drawAurora(uint16_t *buf, int t, int kq) {
+  for (int x = 0; x < W; x++) {
+    int s = (x * kq) >> 8;
+    topTerm[x] = 175 + ((isin(s * 2 + (t >> 1)) * 30) >> 7) + ((isin(s * 5 - t) * 10) >> 7);
+    int a = 150 + ((isin(s * 7 + t) * 50) >> 7) + ((isin(s * 3 - (t >> 1) + 40) * 50) >> 7) +
+            ((isin(s * 19 + (t >> 2)) * 25) >> 7);
+    ampTerm[x] = constrain(a, 0, 255);
+  }
+  for (int y = 0; y < H; y++)
+    for (int x = 0; x < W; x++) {
+      int dy = topTerm[x] - y, f;   // height above the curtain's lower edge
+      if (dy >= 0) f = fallTab[dy < H ? dy : H - 1];
+      else { int g = 255 + dy * 26; f = g > 0 ? (g * g) >> 8 : 0; }
+      buf[y * W + x] = lut[(ampTerm[x] * f) >> 8];
+    }
+}
+
+// Flying down a twisting tube. Distance and angle from the center come from a quarter-
+// screen table (the screen is symmetric about its center), measured in half pixels.
+uint16_t tunDist[120][68];
+uint8_t tunAng[120][68];   // 0..64 = first quadrant of a 256-step circle
+void drawTunnel(uint16_t *buf, int t, int kq) {
+  for (int y = 0; y < H; y++) {
+    bool down = y >= 120;
+    int ay = down ? y - 120 : 119 - y;
+    for (int x = 0; x < W; x++) {
+      bool right = x >= 67;
+      int ax = right ? x - 67 : 67 - x;
+      int a = tunAng[ay][ax], d = tunDist[ay][ax];
+      int ang = (right ? (down ? a : 256 - a) : (down ? 128 - a : 128 + a)) & 255;
+      int idx = 0;
+      if (d >= 16) idx = ((kq * 48) / (d + 6) + t * 2 + ang + (isin(ang * 3 + t) >> 3)) & 255;
+      buf[y * W + x] = lut[idx];
+    }
+  }
+}
+
+// Mirrored eight ways around the center, like a kaleidoscope.
+void drawKaleido(uint16_t *buf, int t, int kq) {
+  for (int y = 0; y < H; y++)
+    for (int x = 0; x < W; x++) {
+      int fx = abs(x - 67), fy = abs(y - 120);
+      if (fx > fy) { int s = fx; fx = fy; fy = s; }
+      int u = (fx * kq) >> 8, w = (fy * kq) >> 8;
+      int v = isin(u * 3 + t) + isin(w * 2 - t + (isin(u * 2 + (t >> 1)) >> 2)) + isin(((u * w) >> 4) + (t >> 1));
+      buf[y * W + x] = lut[((v >> 1) + t) & 255];
+    }
+}
+
+// A slow plasma read as a height map: terraces and contour lines.
+void drawTopo(uint16_t *buf, int t, int kq) {
+  for (int y = 0; y < H; y++) {
+    int sy = (y * kq) >> 8, ry = isin(((sy * 3) >> 1) - (t >> 2));
+    for (int x = 0; x < W; x++) {
+      int sx = (x * kq) >> 8;
+      int v = isin(sx * 2 + (t >> 2)) + ry + isin(sx + sy + (t >> 3)) + isin((((sx - sy) * 3) >> 1) + (t >> 2) + 100);
+      buf[y * W + x] = lut[(v >> 2) + 128];
+    }
+  }
+}
+
+void initTables() {
+  for (int i = 0; i < 256; i++) sinT[i] = (int8_t)(127 * sinf(i * 2 * PI / 256));
+  for (int d = 0; d < H; d++) { int g = 255 - ((d * 3) >> 1); fallTab[d] = g > 0 ? (g * g) >> 8 : 0; }
+  for (int ay = 0; ay < 120; ay++)
+    for (int ax = 0; ax < 68; ax++) {
+      int dx = 2 * ax, dy = 2 * ay + 1;
+      tunDist[ay][ax] = (uint16_t)sqrt((double)(dx * dx + dy * dy));
+      tunAng[ay][ax] = (uint8_t)(atan2((double)dy, (double)dx) * 128 / PI);
+    }
+}
+
+void drawViz() {
+  uint16_t *buf = canvas.getBuffer();
+  int t = (int)phase, kq = (int)(256.0f / cfg.zoom);
+  switch (cfg.viz) {
+    case V_PLASMA:  drawPlasma(buf, t); break;
+    case V_SILK:    drawSilk(buf, t, kq); break;
+    case V_LAVA:    drawLava(buf, t, kq); break;
+    case V_RIPPLES: drawRipples(buf, t, kq); break;
+    case V_AURORA:  drawAurora(buf, t, kq); break;
+    case V_TUNNEL:  drawTunnel(buf, t, kq); break;
+    case V_KALEIDO: drawKaleido(buf, t, kq); break;
+    default:        drawTopo(buf, t, kq); break;
+  }
 }
 
 // ---- settings persistence (debounced to spare the flash)
 void loadSettings() {
   prefs.begin("soft", true);
-  cfg.palette = constrain(prefs.getInt("pal", 0), 0, NPAL - 1);
+  cfg.viz = constrain(prefs.getInt("viz", 0), 0, NVIZ - 1);
+  cfg.hue = constrain(prefs.getInt("hue", 190), 0, 255);
   cfg.speed = prefs.getFloat("speed", 1.0f);
   cfg.zoom = prefs.getFloat("zoom", 1.0f);
   cfg.brightness = prefs.getInt("bright", 255);
@@ -311,7 +490,8 @@ void loadSettings() {
 
 void saveSettings() {
   prefs.begin("soft", false);
-  prefs.putInt("pal", cfg.palette);
+  prefs.putInt("viz", cfg.viz);
+  prefs.putInt("hue", cfg.hue);
   prefs.putFloat("speed", cfg.speed);
   prefs.putFloat("zoom", cfg.zoom);
   prefs.putInt("bright", cfg.brightness);
@@ -345,6 +525,15 @@ void handleSerial() {
     if (line == "bat") {
       Serial.printf("bat gauge %d pct %.1f volt %.3f usb %d suspended %d plugged %d why %s\n",
                     gauge, batPct, batVolt, (int)tud_mounted(), (int)tud_suspended(), (int)plugged, powerWhy);
+    } else if (line == "perf") {   // ms to draw one frame of each visualization
+      int keep = cfg.viz;
+      for (int v = 0; v < NVIZ; v++) {
+        cfg.viz = v;
+        uint32_t a = micros();
+        for (int i = 0; i < 10; i++) drawViz();
+        Serial.printf("%s %.1f ms\n", vizzes[v].name, (micros() - a) / 10000.0f);
+      }
+      cfg.viz = keep;
     } else if (line == "id") {
       Serial.printf("id %d-%d mac %s\n", SERIES, boardId, macString().c_str());
     } else if (line.startsWith("id ")) {
@@ -369,14 +558,12 @@ void markDirty() { dirty = true; dirtyAt = millis(); }
 // ---- web
 void sendState() {
   String s;
-  s.reserve(1400);
+  s.reserve(1600);
   uint32_t now = millis();
   s += "{\"id\":\"" + String(SERIES) + "-" + String(boardId) + "\"";
-  s += ",\"palette\":" + String(toPal);
-  s += ",\"from\":" + String(fromPal);
-  s += ",\"sinceFade\":" + String(now - fadeStart);
+  s += ",\"viz\":" + String(cfg.viz);
+  s += ",\"hue\":" + String(cfg.hue);
   s += ",\"phase\":" + String(phase, 3);
-  s += ",\"fade\":" + String(FADE_MS);
   s += ",\"speed\":" + String(cfg.speed, 2);
   s += ",\"zoom\":" + String(cfg.zoom, 2);
   s += ",\"brightness\":" + String(cfg.brightness);
@@ -384,15 +571,14 @@ void sendState() {
   s += ",\"battery\":" + (batPct >= 0 ? String(constrain((int)roundf(batPct), 0, 100)) : String("null"));
   s += ",\"plugged\":" + String(plugged ? "true" : "false");
   s += ",\"charging\":" + String(charging() ? "true" : "false");
-  s += ",\"palettes\":[";
-  for (int i = 0; i < NPAL; i++) {
+  s += ",\"vizzes\":[";   // names + color stops [pos, hue offset, sat, val]
+  for (int i = 0; i < NVIZ; i++) {
     if (i) s += ",";
-    s += "{\"name\":\"" + String(palettes[i].name) + "\",\"colors\":[";
-    for (int j = 0; j < palettes[i].n; j++) {
-      char hex[10];
-      snprintf(hex, sizeof hex, "\"#%02x%02x%02x\"", palettes[i].c[j].r, palettes[i].c[j].g, palettes[i].c[j].b);
+    s += "{\"name\":\"" + String(vizzes[i].name) + "\",\"stops\":[";
+    for (int j = 0; j < vizzes[i].n; j++) {
+      const Stop &p = vizzes[i].stops[j];
       if (j) s += ",";
-      s += hex;
+      s += "[" + String(p.pos) + "," + String(p.dh) + "," + String(p.s) + "," + String(p.v) + "]";
     }
     s += "]}";
   }
@@ -402,10 +588,8 @@ void sendState() {
 }
 
 void handleSet() {
-  if (server.hasArg("palette")) {
-    int p = constrain(server.arg("palette").toInt(), 0, NPAL - 1);
-    if (p != toPal) goToPalette(p);
-  }
+  if (server.hasArg("viz")) cfg.viz = constrain(server.arg("viz").toInt(), 0, NVIZ - 1);
+  if (server.hasArg("hue")) cfg.hue = constrain(server.arg("hue").toInt(), 0, 255);
   if (server.hasArg("speed")) cfg.speed = constrain(server.arg("speed").toFloat(), 0.0f, 4.0f);
   if (server.hasArg("zoom")) cfg.zoom = constrain(server.arg("zoom").toFloat(), 0.4f, 3.0f);
   if (server.hasArg("brightness")) {
@@ -473,9 +657,7 @@ void setup() {
   tft.setRotation(0);   // screen is mounted rotated; 0 = upright, portrait 135x240
   tft.fillScreen(ST77XX_BLACK);
 
-  for (int i = 0; i < 256; i++) sinT[i] = (int8_t)(127 * sinf(i * 2 * PI / 256));
-  fromPal = toPal = cfg.palette;
-  fadeStart = millis() - FADE_MS;
+  initTables();
   lastFrame = millis();
 
   // Access point + captive portal
@@ -520,13 +702,13 @@ void loop() {
   if (dirty && t0 - dirtyAt > 2000) { saveSettings(); dirty = false; }
   if (!cfg.screenOn) { delay(10); return; }
 
-  int mix = FADE_MS ? min<uint32_t>(256, (t0 - fadeStart) * 256 / FADE_MS) : 256;
-  buildLut(palettes[fromPal], palettes[toPal], mix);
+  static int lutViz = -1, lutHue = -1;
+  if (cfg.viz != lutViz || cfg.hue != lutHue) { buildLut(cfg.viz, cfg.hue); lutViz = cfg.viz; lutHue = cfg.hue; }
 
   // time-based so the web preview can run the same clock
-  phase = fmodf(phase + 2 * cfg.speed * (t0 - lastFrame) / 33.0f, 512.0f);
+  phase = fmodf(phase + 2 * cfg.speed * (t0 - lastFrame) / 33.0f, PHASE_WRAP);
   lastFrame = t0;
-  drawPlasma();
+  drawViz();
   if (t0 - lastV >= 250) { readBattery(t0); lastV = t0; }
   if (plugged) drawBattery();   // USB power present (best guess; see readBattery)
   tft.drawRGBBitmap(0, 0, canvas.getBuffer(), W, H);
