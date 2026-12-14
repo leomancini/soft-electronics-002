@@ -102,6 +102,10 @@ struct ContentView: View {
                     Text("Looking for Soft Series \(id)…")
                         .font(.body)
                         .foregroundStyle(.secondary)
+                    if ble.bluetoothIssue != nil {
+                        BluetoothNotice(ble: ble)
+                            .font(.subheadline)
+                    }
                 }
                 .frame(maxHeight: .infinity)
                 .overlay(alignment: .bottom) {
@@ -296,9 +300,13 @@ struct Header: View {
                 .accessibilityLabel("Screen")
                 .accessibilityValue(ble.on ? "On" : "Off")
                 Menu {
-                    Button("Show Number", systemImage: "number") { ble.flashCode() }
-                        .disabled(ble.codeShowing)
-                    Button("Disconnect", systemImage: "antenna.radiowaves.left.and.right.slash") { ble.forget() }
+                    if ble.demo {
+                        Button("Exit Demo", systemImage: "xmark") { ble.forget() }
+                    } else {
+                        Button("Show Number", systemImage: "number") { ble.flashCode() }
+                            .disabled(ble.codeShowing)
+                        Button("Disconnect", systemImage: "antenna.radiowaves.left.and.right.slash") { ble.forget() }
+                    }
                 } label: {
                     HStack(spacing: 5) {   // plain text with a chevron: a dropdown, not a button
                         Text(ble.name)
@@ -493,6 +501,8 @@ struct PairView: View {
             Group {
                 if ble.pairing {
                     HStack(spacing: 8) { ProgressView(); Text("Connecting…") }
+                } else if ble.bluetoothIssue != nil {
+                    BluetoothNotice(ble: ble)
                 } else if let e = ble.pairError {
                     Text(e).foregroundStyle(.orange)
                 } else {
@@ -531,6 +541,16 @@ struct PairView: View {
         }
         .padding(.horizontal, 24)
         .padding(.bottom, 12)
+        // no Soft at hand: look around the app with a pretend one
+        .overlay(alignment: .topTrailing) {
+            Button("Try a Demo") { ble.startDemo() }
+                .buttonStyle(.plain)
+                .font(.subheadline.weight(.medium))
+                .foregroundStyle(.secondary)
+                .padding(.horizontal, 20)
+                .padding(.vertical, 12)
+                .contentShape(.rect)
+        }
         .focusable()
         .focusEffectDisabled()
         .focused($focused)
@@ -546,6 +566,29 @@ struct PairView: View {
             if digits.count == 3 { ble.pair(code: digits) } else { ble.cancelPairing(); ble.pairError = nil }
         }
         .onChange(of: ble.pairError) { _, e in if e != nil { code = "" } }
+    }
+}
+
+/// Says why no Soft can be found when Bluetooth is off or not allowed. Not allowed: a tap
+/// opens the app's page in Settings, where the switch is.
+struct BluetoothNotice: View {
+    @ObservedObject var ble: SoftBLE
+
+    var body: some View {
+        if ble.bluetooth == .unauthorized, let url = URL(string: UIApplication.openSettingsURLString) {
+            Button {
+                UIApplication.shared.open(url)
+            } label: {
+                HStack(spacing: 4) {
+                    Text(ble.bluetoothIssue ?? "")
+                    Image(systemName: "chevron.right").font(.caption.weight(.semibold))
+                }
+            }
+            .buttonStyle(.plain)
+            .foregroundStyle(.orange)
+        } else {
+            Text(ble.bluetoothIssue ?? "").foregroundStyle(.orange)
+        }
     }
 }
 

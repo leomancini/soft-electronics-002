@@ -39,6 +39,10 @@ final class SoftBLE: NSObject, ObservableObject {
     @Published var nearby: [String] = []
     @Published private(set) var pairing = false
     @Published var pairError: String?
+    /// Bluetooth's state, so the app can say why it finds nothing (off, or not allowed).
+    @Published private(set) var bluetooth: CBManagerState = .unknown
+    /// Showing a pretend board (no hardware needed): "Try a Demo" on the pairing screen.
+    @Published private(set) var demo = false
 
     /// Fresh phase from a state read: (phase, one-way latency in ms). For the preview clock.
     let phase = PassthroughSubject<(Double, Double), Never>()
@@ -65,7 +69,7 @@ final class SoftBLE: NSObject, ObservableObject {
     override init() {
         super.init()
         #if targetEnvironment(simulator)
-        DispatchQueue.main.async { self.startDemo() }
+        DispatchQueue.main.async { self.startSimulatorDemo() }
         #else
         central = CBCentralManager(delegate: self, queue: .main)
         #endif
@@ -115,11 +119,40 @@ final class SoftBLE: NSObject, ObservableObject {
         pendingCode = nil
     }
 
-    /// Unpairs and goes back to the pairing screen.
+    /// Unpairs (or leaves the demo) and goes back to the pairing screen.
     func forget() {
+        demo = false
         UserDefaults.standard.removeObject(forKey: "pairedID")
         pairedID = nil
         if let b = board { central.cancelPeripheralConnection(b) } else { reset() }
+    }
+
+    /// Why no board can be found, when Bluetooth itself is the reason; nil when it's fine.
+    var bluetoothIssue: String? {
+        switch bluetooth {
+        case .poweredOff: "Turn on Bluetooth to find your Soft"
+        case .unauthorized: "Allow Bluetooth for Soft in Settings"
+        case .unsupported: "This device doesn’t have Bluetooth"
+        default: nil
+        }
+    }
+
+    // MARK: demo
+    // A pretend board with the firmware's styles, so the app can be tried without a Soft
+    // (and reviewed by App Review, who don't have one). Nothing is sent anywhere; the
+    // previews run on the phone's own clock. Disconnect in the name menu leaves it.
+
+    func startDemo() {
+        cancelPairing()
+        pairError = nil
+        demo = true
+        central?.stopScan()
+        if let b = board { central.cancelPeripheralConnection(b) }
+        styles = Self.demoStyles
+        name = "Demo Soft"
+        viz = 8; hue = 190; speed = 1; zoom = 1; brightness = 255; on = true
+        battery = 88; plugged = false; charging = false; codeShowing = false
+        connected = true
     }
 
     /// "2-431" -> "431"
@@ -187,7 +220,7 @@ final class SoftBLE: NSObject, ObservableObject {
     // MARK: connection
 
     private func scan() {
-        guard central != nil, central.state == .poweredOn, board == nil else { return }
+        guard central != nil, central.state == .poweredOn, board == nil, !demo else { return }
         central.scanForPeripherals(withServices: [Self.service], options: [CBCentralManagerScanOptionAllowDuplicatesKey: true])
     }
 
@@ -208,7 +241,7 @@ final class SoftBLE: NSObject, ObservableObject {
         setCh = nil
         writing = false
         pending.removeAll()
-        connected = false
+        connected = demo
         scan()
     }
 
@@ -238,11 +271,12 @@ final class SoftBLE: NSObject, ObservableObject {
 
 extension SoftBLE: CBCentralManagerDelegate {
     func centralManagerDidUpdateState(_ c: CBCentralManager) {
+        bluetooth = c.state
         if c.state == .poweredOn { scan() } else { reset() }
     }
 
     func centralManager(_ c: CBCentralManager, didDiscover p: CBPeripheral, advertisementData: [String: Any], rssi: NSNumber) {
-        guard board == nil,
+        guard board == nil, !demo,
               let id = Self.id(fromName: advertisementData[CBAdvertisementDataLocalNameKey] as? String ?? p.name) else { return }
         if seen[id] == nil {
             seen[id] = p
@@ -307,7 +341,7 @@ extension SoftBLE: CBPeripheralDelegate {
     }
 
     func peripheral(_ p: CBPeripheral, didUpdateValueFor ch: CBCharacteristic, error: Error?) {
-        guard error == nil, let data = ch.value else { return }
+        guard error == nil, !demo, let data = ch.value else { return }
         if ch.uuid == Self.stylesChar {
             styles = decodeStyles(data)
             connected = !styles.isEmpty && pendingCode == nil && pairedID != nil
@@ -324,10 +358,9 @@ extension SoftBLE: CBPeripheralDelegate {
     }
 }
 
-#if targetEnvironment(simulator)
-// The simulator has no Bluetooth, so it shows a pretend board with the firmware's styles
-// (generated from the stop arrays in soft/soft.ino; regenerate if they change).
 extension SoftBLE {
+    /// The firmware's styles, for the demo (generated from the stop arrays in
+    /// soft/soft.ino; regenerate if they change).
     static let demoStyles: [SoftStyle] = [
         SoftStyle(name: "Plasma", stops: [[0,0,150,255], [51,21,110,255], [102,43,60,255], [153,235,140,255], [204,213,170,245], [255,0,150,255]]),
         SoftStyle(name: "Silk", stops: [[0,0,240,60], [100,0,200,200], [140,8,50,255], [170,0,170,230], [255,246,240,60]]),
@@ -346,10 +379,14 @@ extension SoftBLE {
         SoftStyle(name: "Wobble", stops: [[0,0,200,255], [127,24,140,255], [128,70,255,70], [255,100,230,200]]),
         SoftStyle(name: "Dots", stops: [[0,0,220,18], [100,236,230,170], [180,0,180,250], [255,24,60,255]]),
     ]
+}
 
+#if targetEnvironment(simulator)
+// The simulator has no Bluetooth, so it always shows the pretend board.
+extension SoftBLE {
     /// Launch arguments pick what to show (for screenshots): -demoScreen pair|looking,
     /// -demoViz <n>, -demoHue <n>, -demoMenu 1 (opens the board menu), -demoOff 1 (screen off), -demoExpand 1 (controls sheet swiped up).
-    func startDemo() {
+    func startSimulatorDemo() {
         let d = UserDefaults.standard
         styles = Self.demoStyles
         name = "Soft Series 2-431"
